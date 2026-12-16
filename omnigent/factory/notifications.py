@@ -97,6 +97,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     TicketValueTooLargeError,
     notification_batch,
+    notification_singleton_input_id,
     notification_singleton_recipient,
 )
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -894,11 +895,12 @@ class FactoryNotifications:
                 again |= await self._deliver_singleton(project, event, load_roles)
             elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
-                self._forget_batch(self._singleton_input_id(event))
+                self._forget_batch(notification_singleton_input_id(event))
                 _logger.warning("Expired undelivered digest activity (%d events)", 1)
             elif (
                 not self._digest_due(event)
-                or self._clock() < self._retry_at.get(self._singleton_input_id(event), (0, 0.0))[1]
+                or self._clock()
+                < self._retry_at.get(notification_singleton_input_id(event), (0, 0.0))[1]
             ):
                 again = True
             else:
@@ -940,7 +942,7 @@ class FactoryNotifications:
         if (
             len(events) == 1
             and self._clock()
-            < self._retry_at.get(self._singleton_input_id(events[0]), (0, 0.0))[1]
+            < self._retry_at.get(notification_singleton_input_id(events[0]), (0, 0.0))[1]
         ):
             return True
         try:
@@ -977,7 +979,7 @@ class FactoryNotifications:
                 EnvelopeCipherUnavailableError,
             ):
                 _logger.warning("Could not reserve singleton notification %s", event.id)
-                self._defer_batch(self._singleton_input_id(event))
+                self._defer_batch(notification_singleton_input_id(event))
                 return True
             if reserved is None:
                 return True
@@ -992,16 +994,11 @@ class FactoryNotifications:
         ):
             _logger.warning("Could not reserve digest notifications (%d events)", len(events))
             for event in events:
-                self._defer_batch(self._singleton_input_id(event))
+                self._defer_batch(notification_singleton_input_id(event))
             return True
         if batch is None:
             return True
         return await self._deliver_batch(project, batch)
-
-    @staticmethod
-    def _singleton_input_id(event: TicketEvent) -> str:
-        key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
-        return hashlib.sha256(key.encode()).hexdigest()[:32]
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)
@@ -1009,7 +1006,7 @@ class FactoryNotifications:
     async def _deliver_singleton(
         self, project: Project, event: TicketEvent, load_roles: _HopRoles
     ) -> bool:
-        input_id = self._singleton_input_id(event)
+        input_id = notification_singleton_input_id(event)
         expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
         if not expired and self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
             return True
