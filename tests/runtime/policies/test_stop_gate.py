@@ -97,7 +97,7 @@ def test_evaluation_error_allows(conversation_store, on, monkeypatch) -> None:  
     assert evaluate_stop_gate(conversation_store, conv) == []
 
 
-def test_hook_blocks_twice_then_passes_and_resets(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_hook_blocks_twice_then_passes_and_resets(tmp_path: Path, on, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     reasons = ["plan steps not done: Verify (failed)"]
     monkeypatch.setattr(claude_hook, "_stop_gate_reason", lambda _d: reasons[0])
     blocked = claude_hook.stop_gate_output(tmp_path, {"hook_event_name": "Stop"})
@@ -110,7 +110,7 @@ def test_hook_blocks_twice_then_passes_and_resets(tmp_path: Path, monkeypatch) -
     assert claude_hook.stop_gate_output(tmp_path, {}) == blocked  # new cycle blocks again
 
 
-def test_hook_new_reason_restarts_count_and_clear_resets(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_hook_new_reason_restarts_count_and_clear_resets(tmp_path: Path, on, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     current = ["a"]
     monkeypatch.setattr(claude_hook, "_stop_gate_reason", lambda _d: current[0])
     claude_hook.stop_gate_output(tmp_path, {})
@@ -122,7 +122,7 @@ def test_hook_new_reason_restarts_count_and_clear_resets(tmp_path: Path, monkeyp
     assert not (tmp_path / "stop_gate_blocks.json").exists()
 
 
-def test_hook_error_and_interrupt_pass(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+def test_hook_error_and_interrupt_pass(tmp_path: Path, on, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
     def boom(_d: Path) -> str:
         raise RuntimeError("server down")
 
@@ -146,3 +146,12 @@ def test_main_stop_emits_block_only_from_gate(tmp_path: Path, monkeypatch, capsy
     monkeypatch.setattr("sys.stdin", io.StringIO('{"hook_event_name": "UserPromptSubmit"}'))
     assert claude_hook.main(["--bridge-dir", str(tmp_path)]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_hook_flag_off_makes_no_server_request(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """With the flag off in the hook process, Stop asks the server nothing."""
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    calls: list[object] = []
+    monkeypatch.setattr(claude_hook, "_stop_gate_reason", lambda d: calls.append(d) or "x")
+    assert claude_hook.stop_gate_output(tmp_path, {"hook_event_name": "Stop"}) is None
+    assert calls == []

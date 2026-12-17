@@ -242,7 +242,10 @@ def stop_gate_output(bridge_dir: Path, payload: dict[str, object]) -> dict[str, 
     """
     state_file = bridge_dir / _STOP_GATE_STATE_FILE
     try:
-        if payload.get("is_interrupt") is True:
+        # Flag off in this process: no server round trip, so the off path adds no load.
+        from omnigent.policies.builtins.harness_controls import harness_controls_apply
+
+        if payload.get("is_interrupt") is True or not harness_controls_apply():
             return None
         reason = _stop_gate_reason(bridge_dir)
         if not reason:
