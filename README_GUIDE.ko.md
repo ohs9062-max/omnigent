@@ -228,4 +228,4 @@ just lint                       # 스테이징된 파일 기준 pre-commit 린�
 - [design/analysis/harness-engine.md](design/analysis/harness-engine.md) — Omnigent 엔진과 의존성 분석
 - [design/analysis/harness-contracts.md](design/analysis/harness-contracts.md) — 기존 계약 추적표
 - [design/analysis/harness-legacy.md](design/analysis/harness-legacy.md) — 기존 Team Harness 기능 및 실행 감사
-- [design/analysis/harness재정의.md](design/analysis/harness재정의.md) / [design/analysis/요구사항.md](design/analysis/요구사항.md) — 하네스 재정의 및 요구사항 문서
+- [harness재정의.md](harness재정의.md) / [요구사항.md](요구사항.md) — 하네스 재정의 및 요구사항 문서
