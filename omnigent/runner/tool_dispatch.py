@@ -2902,7 +2902,7 @@ async def _execute_subagent_tool(
             server_client=server_client,
             conversation_id=conversation_id,
         )
-        return await _send_to_existing_session(
+        return await _send_with_original_request(
             target_session_id,
             message,
             server_client=server_client,
@@ -3293,8 +3293,18 @@ async def _execute_subagent_tool(
         child_wrapper_label = _session_wrapper_label(child_data)
         created_child = True
 
-        # Attach a subagent_cost_budget policy to the child when requested.
-        # Fail closed: a requested budget that cannot be set must not start the child.
+        # Attach a subagent_cost_budget policy to the child when requested (or when harness
+        # controls cap it at the parent's remaining budget). Fail closed: a budget that
+        # cannot be set must not start the child.
+        try:
+            cost_budget = await _tree_capped_cost_budget(
+                cost_budget, server_client=server_client, parent_session_id=conversation_id
+            )
+        except ValueError as exc:
+            warning = await _teardown_failed_child(
+                server_client, child_session_id, created_child=True
+            )
+            return f"Error: sub-agent not started: {exc}" + (f"\n{warning}" if warning else "")
         if cost_budget is not None:
             policy_body = {
                 "name": "__subagent_cost_budget",
@@ -3405,8 +3415,9 @@ async def _execute_subagent_tool(
     # On copy failure we surface the error to the parent and post no
     # event — but first undo the registrations made above so a failed
     # spawn doesn't leak a phantom child.
+    forwarded_message = _with_original_request(message, conversation_id, child_session_id)
     copy_result = await _build_subagent_message_content(
-        _with_original_request(message, conversation_id) if created_child else message,
+        forwarded_message,
         file_ids,
         child_session_id=child_session_id,
         parent_session_id=conversation_id,
@@ -3457,6 +3468,9 @@ async def _execute_subagent_tool(
             return f"{error}\n{teardown_warning}"
         return error
 
+    if forwarded_message != message:
+        _original_request_sent.setdefault(conversation_id, set()).add(child_session_id)
+
     # Return the structured handle mirrored from ``spawn.py``. The debug panel
     # parses this to discover child sessions in the sidebar.
     return json.dumps(
@@ -3471,6 +3485,22 @@ async def _execute_subagent_tool(
             "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
         }
     )
+
+
+async def _send_with_original_request(
+    child_id: str, message: str, *, conversation_id: str, **kwargs: object
+) -> str:
+    forwarded = _with_original_request(message, conversation_id, child_id)
+    result = await _send_to_existing_session(
+        child_id, forwarded, conversation_id=conversation_id, **kwargs
+    )
+    try:
+        handle = json.loads(result)
+    except ValueError:
+        handle = None
+    if forwarded != message and isinstance(handle, dict) and "error" not in handle:
+        _original_request_sent.setdefault(conversation_id, set()).add(child_id)
+    return result
 
 
 async def _send_to_existing_session(
@@ -3797,72 +3827,204 @@ async def _add_named_project(
     return None
 
 
-_ORIGINAL_REQUEST_MAX_CHARS = 4000
-
-
-def _original_request_block(parent_session_id: str) -> str:
+async def _tree_capped_cost_budget(
+    cost_budget: _JsonObject | None,
+    *,
+    server_client: httpx.AsyncClient,
+    parent_session_id: str,
+) -> _JsonObject | None:
     """
-    Frame the parent's latest real user message for a new child's first input.
+    Cap a new child's cost budget at the parent's remaining budget (harness controls only).
+
+    The parent's session ``cost_budget`` / ``subagent_cost_budget`` policy minus the tree spend
+    so far bounds the child, so the tree cannot spend more than the parent's cap. Any lookup
+    failure or an exhausted budget refuses the spawn; parallel spawns each see the same
+    remaining amount, which is not reserved.
+
+    :param cost_budget: The spawn's explicit budget, or ``None``.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
+    :returns: The budget to attach (possibly ``None``).
+    """
+    from omnigent.policies.builtins.harness_controls import harness_controls_stamped
+
+    if not harness_controls_stamped():
+        return cost_budget
+    try:
+        snap = await _get_session_metadata(
+            server_client, parent_session_id, timeout=10.0, include_usage=True
+        )
+        pols = await server_client.get(f"{_session_url(parent_session_id)}/policies", timeout=10.0)
+        if snap.status_code != 200 or pols.status_code != 200:
+            raise ValueError("parent budget lookup failed")
+        data = snap.json()
+        caps = [
+            float(p["factory_params"]["max_cost_usd"])
+            for p in pols.json().get("data", [])
+            if p.get("enabled", True)
+            and str(p.get("handler", "")).endswith(
+                (".cost.cost_budget", ".cost.subagent_cost_budget")
+            )
+            and isinstance(p.get("factory_params"), dict)
+            and p["factory_params"].get("max_cost_usd")
+        ]
+        spent = data.get("total_cost_usd")
+        if not caps:
+            return cost_budget
+        if spent is None:
+            raise ValueError("parent budget lookup failed: usage missing")
+        remaining = min(caps) - float(spent)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        _logger.warning("tree cost budget lookup failed for %s: %s", parent_session_id, exc)
+        raise ValueError(f"parent budget lookup failed: {exc}") from exc
+    if remaining <= 0:
+        raise ValueError("parent cost budget exhausted")
+    out: _JsonObject = dict(cost_budget or {})
+    cap = min(remaining, float(out.get("max_cost_usd") or remaining))
+    out["max_cost_usd"] = cap
+    if "ask_thresholds_usd" in out:
+        out["ask_thresholds_usd"] = [t for t in out["ask_thresholds_usd"] if 0 < t < cap]
+        if not out["ask_thresholds_usd"]:
+            del out["ask_thresholds_usd"]
+    return out
+
+
+_ORIGINAL_REQUEST_MAX_CHARS = 4000
+# Children (per parent) that already received the block; runner memory only, no DB.
+_original_request_sent: dict[str, set[str]] = {}
+
+
+def _real_user_text(item: object) -> str | None:
+    """
+    Return a history item's text when it is a real user message, else ``None``.
+
+    :param item: One runner history item, e.g. ``{"role": "user", "content": "hi"}``.
+    :returns: The message text, or ``None`` for non-user items, system notices and empty text.
+    """
+    if not isinstance(item, dict) or item.get("type") not in (None, "message"):
+        return None
+    if item.get("role") != "user":
+        return None
+    content = item.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") in ("input_text", "text")
+            and isinstance(part.get("text"), str)
+        )
+    else:
+        return None
+    if not text.strip() or text.lstrip().startswith("[System:"):
+        return None
+    return text
+
+
+def _original_request_block(parent_session_id: str, max_chars: int | None = None) -> str:
+    """
+    Frame the parent's first (and, if different, latest) real user message for a child.
 
     Read from the runner's in-memory history; system notices (``[System: ...]``),
-    tool results and non-user items are skipped.
+    tool results and non-user items are skipped. Each message carries its item ref and a
+    short sha256 so a verifier can check the version. Over-long text is truncated with a
+    retrieval hint rather than dropped.
 
     :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
-    :returns: The block to append to the first message, or ``""`` when the parent has no
-        user message in memory.
+    :param max_chars: Cap for the whole block; text is truncated to fit, ``""`` if even the
+        refs/hashes/hints do not fit.
+    :returns: The block to append to the message, or ``""`` when there is nothing to send.
     """
+    import hashlib
+
     from omnigent.runner import app as _app
 
     history = _app._session_histories_ref.get(parent_session_id) or []
-    for pos in range(len(history) - 1, -1, -1):
-        item = history[pos]
-        if not isinstance(item, dict) or item.get("type") not in (None, "message"):
-            continue
-        if item.get("role") != "user":
-            continue
-        content = item.get("content")
-        if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            text = "".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict)
-                and part.get("type") in ("input_text", "text")
-                and isinstance(part.get("text"), str)
+    positions = [pos for pos, item in enumerate(history) if _real_user_text(item) is not None]
+    if not positions:
+        _logger.debug("no user message to forward to a child of %s", parent_session_id)
+        return ""
+    picked = [(positions[0], "Original user request")]
+    if positions[-1] != positions[0]:
+        picked.append((positions[-1], "Latest user request"))
+    parts: list[tuple[str, str]] = []  # (header, text)
+    for pos, label in picked:
+        text = _real_user_text(history[pos]) or ""
+        raw_id = history[pos].get("id")
+        ref = raw_id if isinstance(raw_id, str) and raw_id else f"history[{pos}]"
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        parts.append(
+            (
+                f"\n\n[{label} (parent session {parent_session_id}, item {ref}, "
+                f"sha256 {sha}) — verbatim]\n",
+                text,
             )
-        else:
-            continue
-        if not text.strip() or text.lstrip().startswith("[System:"):
-            continue
-        ref = item.get("id") if isinstance(item.get("id"), str) and item.get("id") else None
-        if len(text) > _ORIGINAL_REQUEST_MAX_CHARS:
-            cut = len(text) - _ORIGINAL_REQUEST_MAX_CHARS
-            text = (
-                text[:_ORIGINAL_REQUEST_MAX_CHARS]
-                + f"\n[truncated {cut} chars — read with sys_session_get_history "
-                f"conversation_id={parent_session_id} ...]"
-            )
-        return (
-            f"\n\n[Original user request (parent session {parent_session_id}, "
-            f"item {ref or f'history[{pos}]'}) — verbatim]\n{text}"
         )
-    _logger.debug("no user message to forward to a child of %s", parent_session_id)
-    return ""
+
+    def render(takes: list[int]) -> str:
+        out = []
+        for (header, text), take in zip(parts, takes, strict=True):
+            body = text[:take]
+            if take < len(text):
+                body += (
+                    f"\n[truncated {len(text) - take} chars — read with sys_session_get_history "
+                    f"conversation_id={parent_session_id} ...]"
+                )
+            out.append(header + body)
+        return "".join(out)
+
+    takes = [min(len(t), _ORIGINAL_REQUEST_MAX_CHARS) for _, t in parts]
+    block = render(takes)
+    if max_chars is None or len(block) <= max_chars:
+        return block
+    # Conservative minimum: every part truncated to nothing, markers included.
+    floor = len(render([0] * len(parts)))
+    if floor > max_chars:
+        _logger.warning(
+            "original request block omitted for a child of %s: refs/hints need %d chars, "
+            "only %d available",
+            parent_session_id,
+            floor,
+            max_chars,
+        )
+        return ""
+    remaining = max_chars - floor
+    fitted: list[int] = []
+    for idx, take in enumerate(takes):
+        share = min(take, remaining // (len(takes) - idx))
+        fitted.append(share)
+        remaining -= share
+    block = render(fitted)
+    while len(block) > max_chars and any(fitted):  # digit-width slack in the markers
+        pos = max(range(len(fitted)), key=fitted.__getitem__)
+        fitted[pos] = max(0, fitted[pos] - (len(block) - max_chars))
+        block = render(fitted)
+    return block if len(block) <= max_chars else ""
 
 
-def _with_original_request(message: str, parent_session_id: str) -> str:
+def _with_original_request(
+    message: str, parent_session_id: str, child_session_id: str | None = None
+) -> str:
     """
-    Append the original-request block when it fits the session message cap.
+    Append the original-request block, truncating it (never silently dropping it) to fit.
 
-    :param message: The parent-written first message for the child.
+    With ``child_session_id`` the block is attached only the first time this runner sends to
+    that child, so reused workers/verifiers get it once rather than on every message.
+
+    :param message: The parent-written message for the child.
     :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
-    :returns: ``message`` with the block, or unchanged when the block would overflow.
+    :param child_session_id: The target child, e.g. ``"conv_child"``; ``None`` always attaches.
+    :returns: ``message`` with the block, or unchanged when already sent or nothing fits.
     """
-    block = _original_request_block(parent_session_id)
-    if block and len(message) + len(block) > LEGACY_SESSION_MESSAGE_MAX_CHARS:
-        _logger.debug("original request block omitted: child message would exceed the cap")
+    if child_session_id is not None and child_session_id in _original_request_sent.get(
+        parent_session_id, ()
+    ):
         return message
+    block = _original_request_block(
+        parent_session_id, LEGACY_SESSION_MESSAGE_MAX_CHARS - len(message)
+    )
     return message + block
 
 
@@ -3934,9 +4096,9 @@ async def _finalize_created_session(
     }
     if isinstance(message, str) and message:
         try:
-            sent = await _send_to_existing_session(
+            sent = await _send_with_original_request(
                 child_id,
-                _with_original_request(message, conversation_id),
+                message,
                 server_client=server_client,
                 conversation_id=conversation_id,
                 publish_event=publish_event,

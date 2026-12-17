@@ -8,6 +8,7 @@ rule. New P0 rules are added to ``_RULES`` only.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Mapping
 from typing import Any, TypeAlias
 
@@ -20,6 +21,11 @@ HARNESS_CONTROLS_LABEL_KEY = "omnigent.harness_controls"
 
 _Json: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 _ALLOW: _Json = {"result": "ALLOW"}
+
+
+def harness_controls_stamped() -> bool:
+    """Return whether the server applied controls to this session."""
+    return os.environ.get("OMNIGENT_HARNESS_CONTROLS") == "1"
 
 
 def harness_controls_apply(*label_maps: Mapping[str, str] | None) -> bool:
