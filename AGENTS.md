@@ -144,6 +144,16 @@ TH에서 반복된 문제는 지시 미이행, 조사·검증 생략, 문서 미
 - **기능 플래그:** `designs/FEATURE_FLAGS.md`를 따른다. 사용 시점에 읽고 재시작 없이 켜고 끌 수 있어야 한다. 꺼지면 관련 백그라운드 작업을 멈춘다. 혼합 버전 서버·호스트·러너에서 안전해야 한다. 기본 off 상태에서는 신규 루프·폴링·I/O·팬아웃·무제한 조회 등 신규 부하가 발생하지 않아야 한다. 작은 안전 변경은 플래그를 강제하지 않고, 큰 안전 변경은 중앙 default-on, 운영 부하 위험 변경은 I/O 전 중앙 default-off 관문을 사용한다. 기능당 하나의 관문을 우선 재사용한다. 스키마 변경은 별도 승인 및 배포 순서를 정하고 새 스키마 의존 코드는 관문으로 보호한다.
 - **의존성:** 불필요한 의존성 추가 금지. 변경 시 기존 잠금 파일·미러 호환성 및 `CONTRIBUTING.md`를 확인한다. 내부 미러 접근이 가능하면 `just check-internal-mirror`를 활용한다. 미러 제한을 우회하거나 승인 라벨을 스스로 부여하지 않는다.
 - **Git 및 개발 관문:** `just ensure` 또는 `just hooks`로 기존 Hook을 설치하고 `just --list`로 명령을 확인한다. `just lint`는 staged, `just lint-all`은 전체 검사다. `--no-verify` 금지. `dev/lint/lint_reference_policy.py` 규칙을 유지하고 검사 통과를 위한 예외 확대 금지. 커밋·push·merge·배포는 2장 승인 및 4장 배포 규칙을 따른다. 필수 Hook과 CI를 우회하지 않는다.
+- **저장소와 브랜치 기준:**
+  - 로컬 기준 저장소는 `/home/hs/rang/omnigent`, 기준 브랜치는 `main`이고, 로컬 `main`은 `origin/main`을 추적한다.
+  - `origin`은 본인 저장소 `ohs9062-max/omnigent`(공개), `upstream`은 원본 `omnigent-ai/omnigent`다.
+  - 워커와 기능 개발은 임시 작업트리·브랜치에서 하고, 최종 결과는 기준 저장소 `main`으로 통합한다.
+  - 검증과 승인을 마친 변경만 로컬 `main`과 `origin/main`에 같은 커밋으로 반영한다.
+  - 강제 push, 미검증 병합, 임의 브랜치 삭제, 미병합 변경 유실을 금지한다. upstream 변경은 `origin/main`을 거쳐 병합 후 회귀 검증한다.
+  - 공개 저장소이므로 push 전에 비밀·개인 정보 노출을 확인한다.
+- **실행본 분리:**
+  - `omni` 설치본은 검증된 커밋으로 빌드한 wheel의 non-editable 설치만 쓴다. editable 설치와 미검증 코드의 자동 반영을 금지한다.
+  - 설치본 교체는 승인 후 실행 중 세션을 정리하고 진행한다.
 - **개발 환경과 DB:** 일반 로컬 개발 백엔드는 사용자가 격리를 요청하지 않는 한 `~/.omnigent/chat.db`를 사용하고 건강한 기존 백엔드를 재사용한다. 필요 시 `uv run --no-sync omnigent server --database-uri "sqlite:///$HOME/.omnigent/chat.db"`로 지정한다. `server --background`는 `OMNIGENT_DATABASE_URI="sqlite:///$HOME/.omnigent/chat.db"`를 사용한다. 프론트·호스트는 같은 백엔드를 사용하고 실제 DB URI를 확인한다. 자동 테스트는 격리 DB를 유지하며 실험·회귀 시험이 운영 상태를 변경하지 않게 한다.
 - **검증과 UI:** `feature-map/README.md` 및 관련 기능 지도를 참조한다. 브라우저 실행·스크린샷·녹화·브라우저 E2E는 기존 계약대로 사용자 명시 승인 시 수행한다. 필요한 검증을 승인 제한 때문에 하지 못하면 미검증으로 기록한다. 사용자에게 검증 책임을 떠넘기지 않으며 필요한 경우 재현 명령을 제공한다. UI 개발 명령은 `just dev ui`(UI만), `just dev`(서버·호스트 포함)를 우선 참조한다.
 - **외부 PR 및 폐기:** 승인된 PR에는 기존 템플릿의 필수 항목, 실제 diff, 검증 및 한계를 기록한다. PR용 캡처는 저장소에 커밋하지 않고 개인정보를 제거한다. 기능 폐기 시 제거 목표 버전을 코드·변경 설명에 남긴다.
