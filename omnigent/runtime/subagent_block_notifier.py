@@ -27,6 +27,8 @@ import threading
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from omnigent.util.session_lifecycle import is_session_closed
+
 if TYPE_CHECKING:
     from omnigent.entities.conversation import Conversation
     from omnigent.stores import ConversationStore
@@ -328,8 +330,17 @@ class SubagentBlockNotifier:
                 if key in self._notified or self._resolution_signals.get(key) is not signal:
                     return
                 verdict = self._verdicts.pop(signal, None)
+            # A child closed/archived meanwhile needs no follow-up; it would only
+            # cost the parent an empty model turn.
+            current = await asyncio.to_thread(
+                self._conversation_store.get_conversation, conversation_id
+            )
+            if current is None or current.archived or is_session_closed(
+                current.labels, current.title
+            ):
+                return
             await self._deliver_with_retry(
-                parent_id, child, _format_resolution_notice(child, verdict), armed_id=None
+                parent_id, current, _format_resolution_notice(current, verdict), armed_id=None
             )
         finally:
             with self._lock:

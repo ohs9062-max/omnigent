@@ -1044,3 +1044,71 @@ async def test_steered_turn_that_reports_running_is_never_bounded(
     finally:
         subagent_work.unregister_subagent_work_for_session(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.parametrize("unconfirmed", [True, False])
+def test_unconfirmed_idle_completion_carries_status_detail(unconfirmed: bool) -> None:
+    """A bare-idle completion reaches the inbox tagged; a confirmed one is not."""
+    parent_id = uuid.uuid4().hex
+    child_id = uuid.uuid4().hex
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="worker",
+        title="t",
+    )
+    subagent_work.mark_subagent_work_terminal(
+        child_id, status="completed", output="ok", unconfirmed_idle=unconfirmed
+    )
+    item = inbox.get_nowait()
+    assert item["status"] == "completed"
+    assert item.get("status_detail") == ("unconfirmed_idle" if unconfirmed else None)
+
+
+@pytest.mark.asyncio
+async def test_wake_skipped_when_parent_inbox_already_drained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    No wake POST (hence no parent turn) when the inbox holds nothing undelivered.
+
+    The result was already drained via ``sys_read_inbox`` in an earlier turn, so
+    a wake would only open an empty parent model turn.
+    """
+
+    parent_id = uuid.uuid4().hex
+    child_id = uuid.uuid4().hex
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    wake_bodies: list[dict[str, Any]] = []
+
+    class _WakeRecordingServerClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url.rstrip("/").endswith(f"/v1/sessions/{parent_id}/events"):
+                wake_bodies.append(kwargs.get("json") or {})
+            return self._Response()
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=_WakeRecordingServerClient(),  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="claude-native", title="impl"
+    )
+    # The queued payload is drained before the wake is scheduled.
+    monkeypatch.setattr(subagent_work, "bounded_put", lambda *_a, **_k: None)
+    try:
+        ack = app.state.mark_subagent_terminal_and_wake(
+            child_id, status="completed", output="done", confirmed_completion=True
+        )
+        assert ack.delivered_now
+        assert inbox.empty()
+        for _ in range(5):
+            await asyncio.sleep(0)
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+    assert wake_bodies == []

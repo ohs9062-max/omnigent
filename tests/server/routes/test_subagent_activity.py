@@ -303,3 +303,78 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         "title": "Inspect authentication",
         **({"status": expected} if expected else {}),
     }
+
+
+def _journal(store: SqlAlchemyConversationStore, session_id: str) -> list[Any]:
+    from omnigent.server.session_journal import open_store
+
+    journal = open_store(store)
+    assert journal is not None
+    return list(journal.list_entries(session_id, order="asc").entries)
+
+
+@pytest.mark.asyncio
+async def test_delegation_and_return_are_journaled_in_the_parent(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(
+        parent_conversation_id=parent.id, title="researcher:Audit", reasoning_effort="high"
+    )
+    store.append(
+        child.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r0",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "x" * 120}]
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="assistant", agent="a", content=[{"type": "output_text", "text": "ok"}]
+                ),
+            ),
+        ],
+    )
+    store.set_session_usage(
+        child.id, {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12, "total_cost_usd": 0.5}
+    )
+    monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", Mock())
+    for _ in range(2):  # a retry adds no second entry
+        await record_subagent_activity(child.id, "delegated", store)
+        await record_subagent_activity(child.id, "returned", store, status="completed")
+    entries = _journal(store, parent.id)
+    assert [e.kind for e in entries] == ["dispatch", "dispatch_result"]
+    assert entries[0].content["child"] == child.id
+    assert entries[0].content["reasoning_effort"] == "high"
+    assert entries[0].content["instruction_chars"] == 120
+    assert entries[1].content["status"] == "completed"
+    assert entries[1].content["duration_s"] >= 0
+    assert entries[1].content["total_tokens"] == 12
+    assert entries[1].content["cost_usd"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_journal_write_failure_does_not_block_delegation(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id, title="r:Audit")
+    publish = Mock()
+    monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", publish)
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("journal down")
+
+    monkeypatch.setattr("omnigent.stores.session_journal_store.SessionJournalStore.append", boom)
+    await record_subagent_activity(child.id, "delegated", store)
+    assert publish.call_count == 1
+    assert [i.data.event_type for i in store.list_items(parent.id).data] == [
+        "session.subagent.delegated"
+    ]

@@ -182,7 +182,13 @@ def test_plan_raw_size_is_capped() -> None:
 def test_contents_only_for_kinds_with_a_writer() -> None:
     with pytest.raises(InvalidJournalEntryError, match="unknown plan fields: version"):
         normalize_content("plan", {"name": "A", "steps": [_step("a")], "version": 7})
-    with pytest.raises(InvalidJournalEntryError, match="dispatch entries can't be written yet"):
+    with pytest.raises(InvalidJournalEntryError, match="plan_status entries can't be written yet"):
+        normalize_content("plan_status", {})
+    with pytest.raises(InvalidJournalEntryError, match="names its child"):
         normalize_content("dispatch", {})
+    assert normalize_content("dispatch_result", {"child": "c", "status": "done", "retries": None}) == {
+        "child": "c",
+        "status": "done",
+    }
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})

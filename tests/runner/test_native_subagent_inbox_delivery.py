@@ -1314,3 +1314,102 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
     ]
 
     assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+
+
+@pytest.mark.asyncio
+async def test_drain_inbox_requeues_and_defers_receipts_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A drain that fails mid-way writes no receipt and returns every item to the inbox.
+
+    Receipts are recorded only after all items are formatted, so a failure
+    before the tool result exists cannot lose a delivered-looking result.
+    """
+    from omnigent.runner import tool_dispatch
+
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    first = {"type": "sub_agent", "work_id": "w1", "status": "completed"}
+    second = {"type": "sub_agent", "work_id": "w2", "status": "completed"}
+    inbox.put_nowait(first)
+    inbox.put_nowait(second)
+    cleaned: list[str] = []
+    calls = 0
+
+    async def evaluate(payload: dict[str, Any], **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError
+        return tool_dispatch._SubagentInboxEvaluation(payload=payload, retry_original=False)
+
+    async def cleanup(payload: dict[str, Any], **_kwargs: Any) -> None:
+        cleaned.append(payload["work_id"])
+
+    monkeypatch.setattr(tool_dispatch, "_evaluate_subagent_inbox_output", evaluate)
+    monkeypatch.setattr(tool_dispatch, "_cleanup_drained_subagent_work", cleanup)
+    monkeypatch.setattr(tool_dispatch, "_format_async_task_item", lambda p: p["work_id"])
+
+    with pytest.raises(asyncio.CancelledError):
+        await tool_dispatch._drain_inbox(inbox)
+
+    assert cleaned == []
+    assert [inbox.get_nowait(), inbox.get_nowait()] == [first, second]
+
+    calls = 10
+    assert await tool_dispatch._drain_inbox(inbox) == "Inbox is empty — no completed tasks."
+    inbox.put_nowait(first)
+    assert await tool_dispatch._drain_inbox(inbox) == "w1"
+    assert cleaned == ["w1"]
+
+
+@pytest.mark.asyncio
+async def test_drain_inbox_requeues_only_unreceipted_items_when_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure while writing receipts re-queues only the items still without one."""
+    from omnigent.runner import tool_dispatch
+
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    first = {"type": "sub_agent", "work_id": "w1", "status": "completed"}
+    second = {"type": "sub_agent", "work_id": "w2", "status": "completed"}
+    inbox.put_nowait(first)
+    inbox.put_nowait(second)
+    cleaned: list[str] = []
+
+    async def evaluate(payload: dict[str, Any], **_kwargs: Any) -> Any:
+        return tool_dispatch._SubagentInboxEvaluation(payload=payload, retry_original=False)
+
+    async def cleanup(payload: dict[str, Any], **_kwargs: Any) -> None:
+        if payload["work_id"] == "w2":
+            raise RuntimeError("label write failed")
+        cleaned.append(payload["work_id"])
+
+    monkeypatch.setattr(tool_dispatch, "_evaluate_subagent_inbox_output", evaluate)
+    monkeypatch.setattr(tool_dispatch, "_cleanup_drained_subagent_work", cleanup)
+    monkeypatch.setattr(tool_dispatch, "_format_async_task_item", lambda p: p["work_id"])
+
+    with pytest.raises(RuntimeError):
+        await tool_dispatch._drain_inbox(inbox)
+
+    assert cleaned == ["w1"]
+    assert inbox.get_nowait() == second
+    assert inbox.empty()
+
+
+def test_no_output_marker_renders_as_incomplete() -> None:
+    """The runner's explicit no-output marker is not presented as a returned result."""
+    from omnigent.runner import tool_dispatch
+
+    text = tool_dispatch._format_async_task_item(
+        {
+            "type": "sub_agent",
+            "handle_id": "child1",
+            "agent": "worker",
+            "title": "t",
+            "status": "completed",
+            "output": "[System: sub-agent completed with no output]",
+        }
+    )
+    assert "incomplete — worker:t produced no output" in text
+    assert "returned:" not in text

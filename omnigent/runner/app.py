@@ -6057,7 +6057,8 @@ def create_runner_app(
         is_rewake: bool = False,
     ) -> None:
         inbox = _session_inboxes.get(session_id)
-        if inbox is None:
+        # Nothing undelivered (already drained via sys_read_inbox): no turn to open.
+        if inbox is None or inbox.empty():
             return
         if session_id in _subagent_wake_pending:
             return
@@ -6272,6 +6273,7 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        unconfirmed_idle: bool = False,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
@@ -6280,6 +6282,7 @@ def create_runner_app(
             only_if_work_id=only_if_work_id,
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
+            unconfirmed_idle=unconfirmed_idle,
         )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
@@ -9275,6 +9278,7 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
+                        unconfirmed_idle=turn_completed is not True,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)

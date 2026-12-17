@@ -11524,7 +11524,7 @@ def test_format_async_task_item_truncated_subagent_output_names_retrieval_path()
     """
     from omnigent.runner.tool_dispatch import _INBOX_OUTPUT_MAX_CHARS, _format_async_task_item
 
-    long_output = "X" * (_INBOX_OUTPUT_MAX_CHARS + 8000)
+    long_output = "H" * 9000 + "M" * 7000 + "T" * 4000
     line = _format_async_task_item(
         {
             "type": "sub_agent",
@@ -11536,7 +11536,11 @@ def test_format_async_task_item_truncated_subagent_output_names_retrieval_path()
             "output": long_output,
         }
     )
+    assert _INBOX_OUTPUT_MAX_CHARS == 12000
+    # Head (8000) and tail (4000) survive; the middle 8000 chars are omitted.
     assert "...[truncated 8000 chars" in line
+    assert "H" * 8000 in line and line.rstrip("]").endswith("T" * 4000)
+    assert "M" * 100 not in line
     assert "sys_session_get_history conversation_id=conv_child_long" in line
     assert f"content_max_chars={len(long_output)}" in line
 
@@ -11559,8 +11563,27 @@ def test_format_async_task_item_truncated_generic_task_keeps_plain_marker() -> N
             "output": "Y" * (_INBOX_OUTPUT_MAX_CHARS + 500),
         }
     )
-    assert "...[truncated 500 chars]" in line
+    assert "...[truncated 500 chars]..." in line
     assert "sys_session_get_history" not in line
+
+
+def test_format_async_task_item_subagent_status_detail_wording() -> None:
+    """Empty and unconfirmed-idle completions read differently from a confirmed one."""
+    from omnigent.runner.tool_dispatch import _format_async_task_item
+
+    base = {
+        "type": "sub_agent",
+        "handle_id": "c1",
+        "agent": "worker",
+        "title": "t",
+        "status": "completed",
+        "output": "done",
+    }
+    assert "completed — worker:t returned: done" in _format_async_task_item(base)
+    unconfirmed = _format_async_task_item({**base, "status_detail": "unconfirmed_idle"})
+    assert "completed (unconfirmed idle) — worker:t returned: done" in unconfirmed
+    empty = _format_async_task_item({**base, "output": "  "})
+    assert "incomplete — worker:t produced no output" in empty
 
 
 @pytest.mark.asyncio

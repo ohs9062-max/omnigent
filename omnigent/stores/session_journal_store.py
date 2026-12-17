@@ -497,7 +497,11 @@ class SessionJournalStore:
             copied_plan_text = None
             previous = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
             boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
-            starts_run = (kind == "plan" or previous is not None) and (
+            # A delegation record never opens a run; it only annotates the journal.
+            starts_run = (
+                kind not in ("dispatch", "dispatch_result")
+                and (kind == "plan" or previous is not None)
+            ) and (
                 (kind == "plan" and workflow_id is not None and start_run)
                 or (boundary.scheduled_task_run_id if boundary else None) != scheduled_task_run_id
             )

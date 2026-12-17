@@ -147,6 +147,8 @@ class _SubagentWorkEntry:
     :param corrected_status: The provisional status this terminal report
         overturned, e.g. ``"cancelled"`` when a confirmed completion
         corrected an optimistic cancellation. ``None`` for a direct report.
+    :param status_detail: In-memory refinement of ``completed`` for the parent's
+        inbox text, e.g. ``"unconfirmed_idle"``; never sent over HTTP.
     :param launch_timed_out: Whether the recorded ``failed`` came from the
         launch-liveness reaper rather than from the child itself. Such a
         failure is a guess ("no start acknowledgment"), so a genuine
@@ -175,6 +177,7 @@ class _SubagentWorkEntry:
     delivered: bool = False
     cancellation_confirmed: bool = False
     corrected_status: str | None = None
+    status_detail: str | None = None
     launch_timed_out: bool = False
     child_start_reported: bool = False
     child_start_response_id: str | None = None
@@ -944,6 +947,7 @@ def mark_subagent_work_terminal(
     only_if_work_id: str | None = None,
     confirmed_completion: bool = False,
     confirmed_cancellation: bool = False,
+    unconfirmed_idle: bool = False,
 ) -> _SubagentDeliveryAck:
     """
     Mark a sub-agent dispatch terminal and notify the parent inbox.
@@ -975,9 +979,12 @@ def mark_subagent_work_terminal(
         confirmed kill. It marks the dispatch's cancellation final (including
         a delivered or drained provisional entry) so a late survivor
         completion can no longer correct it.
+    :param unconfirmed_idle: Whether this ``completed`` is a bare idle assumed
+        complete (no confirmed turn-end); the parent is told it is unconfirmed.
     :returns: Delivery acknowledgement for this terminal report.
     :raises ValueError: If ``status`` is not terminal.
     """
+    detail = "unconfirmed_idle" if unconfirmed_idle and status == "completed" else None
     # A confirmed completion is the only edge that corrects an optimistic
     # cancellation: a surviving child that genuinely fails keeps the cancelled
     # outcome, and a confirmed kill makes the abort final.
@@ -1048,6 +1055,7 @@ def mark_subagent_work_terminal(
         # the edge race; re-delivery is the mitigation, not a prevention.
         if status == "failed" and entry.status == "completed":
             entry.status = status
+            entry.status_detail = None
             entry.output = output
             entry.completed_at = time.time()
             entry.delivered = False
@@ -1055,6 +1063,7 @@ def mark_subagent_work_terminal(
         # A child-reported terminal state supersedes the reaper's provisional failure.
         if entry.launch_timed_out and status in ("completed", "failed"):
             entry.status = status
+            entry.status_detail = detail
             entry.output = output
             entry.completed_at = time.time()
             entry.delivered = False
@@ -1081,10 +1090,12 @@ def mark_subagent_work_terminal(
         )
         if not keep_recorded:
             entry.status = status
+            entry.status_detail = detail
             entry.output = output
             entry.completed_at = time.time()
         return _deliver_subagent_completion(entry)
     entry.status = status
+    entry.status_detail = detail
     entry.output = output
     entry.completed_at = time.time()
     if confirms_cancellation:
@@ -1201,6 +1212,8 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
+    if entry.status_detail is not None:
+        item["status_detail"] = entry.status_detail
     bounded_put(
         inbox,
         item,

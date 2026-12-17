@@ -208,3 +208,56 @@ async def test_repeat_listings_reuse_the_cached_confinement() -> None:
     assert _names(await _agent_list(session, seen)) == ["codex", "mystery"]
     assert _names(await _agent_list(session, seen)) == ["codex", "mystery"]
     assert seen.count("/v1/sessions/conv_parent") == 3  # One routing lookup, two readiness reads.
+
+
+def _history(monkeypatch: pytest.MonkeyPatch, items: list[dict[str, Any]]) -> None:
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setitem(runner_app._session_histories_ref, "conv_parent", items)
+
+
+def _user(text: str, item_id: str | None = None) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+        "id": item_id,
+    }
+
+
+def test_original_request_block_uses_latest_real_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _history(
+        monkeypatch,
+        [
+            _user("old", "item_1"),
+            _user("fix the bug", "item_2"),
+            _user("[System: sub-agent a/b finished (completed)]", "item_3"),
+            {"type": "function_call_output", "output": "tool result"},
+            {"type": "message", "role": "assistant", "content": "ok"},
+        ],
+    )
+    block = tool_dispatch._original_request_block("conv_parent")
+    assert block == (
+        "\n\n[Original user request (parent session conv_parent, item item_2) — verbatim]\n"
+        "fix the bug"
+    )
+
+
+def test_original_request_block_caps_long_text_and_points_at_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _history(monkeypatch, [_user("x" * 4500)])
+    block = tool_dispatch._original_request_block("conv_parent")
+    assert "item history[0]" in block
+    assert "x" * 4000 in block and "x" * 4001 not in block
+    assert "[truncated 500 chars — read with sys_session_get_history conversation_id=conv_parent" in block
+
+
+def test_original_request_block_omitted_without_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _history(monkeypatch, [_user("[System: wake]"), {"type": "message", "role": "assistant"}])
+    assert tool_dispatch._original_request_block("conv_parent") == ""
+    assert tool_dispatch._original_request_block("conv_unknown") == ""

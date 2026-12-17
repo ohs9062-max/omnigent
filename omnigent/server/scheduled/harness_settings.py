@@ -16,6 +16,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    inherited_permission_mode,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
@@ -338,8 +339,9 @@ def creator_session_launch_options(
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
-    ``None`` keeps the new session's agent default: the harness isn't Claude Code or
-    Codex, the two run different harnesses, the creator's mode cannot be told, or it
+    ``None`` keeps the new session's agent default: a harness isn't Claude Code or
+    Codex, the creator's mode cannot be told or has no equivalent in a different
+    harness (skipping, planning and read-only modes aren't carried over), or it
     skips approval and the new session runs off the creator's host, where the user
     never chose that mode.
 
@@ -350,15 +352,20 @@ def creator_session_launch_options(
     :returns: Launch args and labels, as :func:`permission_mode_launch_options` returns.
     """
     harness = canonicalize_harness(harness) or harness
+    creator_harness = canonicalize_harness(creator_harness) or creator_harness
     if (
-        harness is None
-        or harness not in _INHERITED_MODE_HARNESSES
-        or harness != (canonicalize_harness(creator_harness) or creator_harness)
+        harness not in _INHERITED_MODE_HARNESSES
+        or creator_harness not in _INHERITED_MODE_HARNESSES
     ):
         return None
-    mode = session_permission_mode(creator, harness)
+    mode = session_permission_mode(creator, creator_harness)
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
         return None
+    if harness != creator_harness:
+        # Same concept in the child's vocabulary; never a skipping or wider mode.
+        mode = inherited_permission_mode(creator_harness, mode, harness)
+        if mode is None:
+            return None
     return permission_mode_launch_options(harness, mode)
 
 

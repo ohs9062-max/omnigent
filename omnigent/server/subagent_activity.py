@@ -160,6 +160,57 @@ def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) ->
         after = page.last_id
 
 
+def _write_dispatch_journal(
+    store: ConversationStore, child: Conversation, phase: str, status: str | None, key: str
+) -> None:
+    """Add one journal entry to the parent for a delegation or its return; never raises."""
+    try:
+        from omnigent.db.utils import now_epoch
+        from omnigent.server.session_journal import open_store
+
+        journal = open_store(store)
+        if journal is None or child.parent_conversation_id is None:
+            return
+        if phase == "delegated":
+            first = next(
+                (
+                    row.data
+                    for row in store.list_items(child.id, limit=5).data
+                    if isinstance(row.data, MessageData)
+                    and row.data.role == "user"
+                    and not row.data.is_meta
+                ),
+                None,
+            )
+            chars = (
+                sum(len(b.get("text") or "") for b in first.content if isinstance(b, dict))
+                if first is not None
+                else None
+            )
+            kind, content = "dispatch", {
+                "child": child.id,
+                "agent": child.sub_agent_name or child.agent_id,
+                "title": _title(child),
+                "model": child.model_override or child.reported_model,
+                "reasoning_effort": child.reasoning_effort,
+                "instruction_chars": chars,
+            }
+        else:
+            usage = child.session_usage or {}
+            kind, content = "dispatch_result", {
+                "child": child.id,
+                "status": status,
+                "duration_s": max(0, now_epoch() - child.created_at),
+                "input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"),
+                "total_tokens": usage.get("total_tokens"),
+                "cost_usd": usage.get("total_cost_usd"),
+            }
+        journal.append(child.parent_conversation_id, kind, content, idempotency_key=key)
+    except Exception:  # a journal failure must not block delegation or delivery
+        _logger.warning("Could not journal %s of %s", phase, child.id, exc_info=True)
+
+
 async def record_subagent_activity(
     child_id: str,
     phase: Literal["delegated", "returned"],
@@ -245,6 +296,9 @@ async def record_subagent_activity(
                 type="response.output_item.done", item=persisted.to_api_dict()
             )
             session_stream.publish(parent_id, event.model_dump())
+            await asyncio.to_thread(
+                _write_dispatch_journal, store, child, phase, status, f"subagent:{stable_id}"
+            )
         if phase == "delegated" and any(
             child.labels.get(label)
             for label in (

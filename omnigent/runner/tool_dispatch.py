@@ -258,6 +258,9 @@ def _string_mapping(value: object) -> dict[str, str] | None:
 
 
 _INBOX_OUTPUT_MAX_CHARS = 12000
+_SUBAGENT_NO_OUTPUT_MARKER = "[System: sub-agent completed with no output]"
+_INBOX_OUTPUT_HEAD_CHARS = 8000
+_INBOX_OUTPUT_TAIL_CHARS = 4000
 _OS_ENV_SHELL_DEFAULT_TIMEOUT_S = 120.0
 _RUNNER_EXECUTION_TIMEOUT_S = 7200.0
 _SUBAGENT_POLICY_STATUSES = frozenset({"completed", "failed"})
@@ -3397,7 +3400,7 @@ async def _execute_subagent_tool(
     # event — but first undo the registrations made above so a failed
     # spawn doesn't leak a phantom child.
     copy_result = await _build_subagent_message_content(
-        message,
+        _with_original_request(message, conversation_id) if created_child else message,
         file_ids,
         child_session_id=child_session_id,
         parent_session_id=conversation_id,
@@ -3788,6 +3791,75 @@ async def _add_named_project(
     return None
 
 
+_ORIGINAL_REQUEST_MAX_CHARS = 4000
+
+
+def _original_request_block(parent_session_id: str) -> str:
+    """
+    Frame the parent's latest real user message for a new child's first input.
+
+    Read from the runner's in-memory history; system notices (``[System: ...]``),
+    tool results and non-user items are skipped.
+
+    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
+    :returns: The block to append to the first message, or ``""`` when the parent has no
+        user message in memory.
+    """
+    from omnigent.runner import app as _app
+
+    history = _app._session_histories_ref.get(parent_session_id) or []
+    for pos in range(len(history) - 1, -1, -1):
+        item = history[pos]
+        if not isinstance(item, dict) or item.get("type") not in (None, "message"):
+            continue
+        if item.get("role") != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") in ("input_text", "text")
+                and isinstance(part.get("text"), str)
+            )
+        else:
+            continue
+        if not text.strip() or text.lstrip().startswith("[System:"):
+            continue
+        ref = item.get("id") if isinstance(item.get("id"), str) and item.get("id") else None
+        if len(text) > _ORIGINAL_REQUEST_MAX_CHARS:
+            cut = len(text) - _ORIGINAL_REQUEST_MAX_CHARS
+            text = (
+                text[:_ORIGINAL_REQUEST_MAX_CHARS]
+                + f"\n[truncated {cut} chars — read with sys_session_get_history "
+                f"conversation_id={parent_session_id} ...]"
+            )
+        return (
+            f"\n\n[Original user request (parent session {parent_session_id}, "
+            f"item {ref or f'history[{pos}]'}) — verbatim]\n{text}"
+        )
+    _logger.debug("no user message to forward to a child of %s", parent_session_id)
+    return ""
+
+
+def _with_original_request(message: str, parent_session_id: str) -> str:
+    """
+    Append the original-request block when it fits the session message cap.
+
+    :param message: The parent-written first message for the child.
+    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
+    :returns: ``message`` with the block, or unchanged when the block would overflow.
+    """
+    block = _original_request_block(parent_session_id)
+    if block and len(message) + len(block) > LEGACY_SESSION_MESSAGE_MAX_CHARS:
+        _logger.debug("original request block omitted: child message would exceed the cap")
+        return message
+    return message + block
+
+
 async def _finalize_created_session(
     data: _JsonObject,
     *,
@@ -3858,7 +3930,7 @@ async def _finalize_created_session(
         try:
             sent = await _send_to_existing_session(
                 child_id,
-                message,
+                _with_original_request(message, conversation_id),
                 server_client=server_client,
                 conversation_id=conversation_id,
                 publish_event=publish_event,
@@ -10715,10 +10787,11 @@ def _truncate_inbox_output(output: object, *, source_session_id: str | None = No
         if source_session_id
         else ""
     )
-    return (
-        text[:_INBOX_OUTPUT_MAX_CHARS].rstrip()
-        + f"\n...[truncated {len(text) - _INBOX_OUTPUT_MAX_CHARS} chars{hint}]"
-    )
+    # Keep head and tail: a handoff's conclusion is usually at the end.
+    head = text[:_INBOX_OUTPUT_HEAD_CHARS].rstrip()
+    tail = text[-_INBOX_OUTPUT_TAIL_CHARS:].lstrip()
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n...[truncated {omitted} chars{hint}]...\n{tail}"
 
 
 def _format_async_task_item(payload: _JsonObject) -> str:
@@ -10740,7 +10813,9 @@ def _format_async_task_item(payload: _JsonObject) -> str:
     # text — the runner delivers "" rather than fabricating from stale
     # history) must read as "produced no output", not a dangling
     # "…returned: " that the parent LLM mistakes for a truncated handoff.
-    has_output = bool(output and output.strip())
+    has_output = bool(output and output.strip()) and output.strip() != (
+        _SUBAGENT_NO_OUTPUT_MARKER
+    )
     if payload.get("type") == "sub_agent":
         agent = payload.get("agent") or payload.get("tool_name", "sub_agent")
         title = payload.get("title", "")
@@ -10756,11 +10831,17 @@ def _format_async_task_item(payload: _JsonObject) -> str:
             )
             if not has_output:
                 return (
-                    f"[System: sub-agent task {handle_id} completed — {target} "
+                    f"[System: sub-agent task {handle_id} incomplete — {target} "
                     f"produced no output{corrected}]"
                 )
+            # A bare idle with no confirmed turn-end is only assumed complete.
+            label = (
+                "completed (unconfirmed idle)"
+                if payload.get("status_detail") == "unconfirmed_idle"
+                else "completed"
+            )
             return (
-                f"[System: sub-agent task {handle_id} completed — {target} "
+                f"[System: sub-agent task {handle_id} {label} — {target} "
                 f"returned: {output}{corrected}]"
             )
         if status == "failed":
@@ -11045,34 +11126,56 @@ async def _drain_inbox(
         return "Inbox is empty — no completed tasks."
     items: list[str] = []
     retry_payloads: list[_JsonObject] = []
-    while not inbox.empty():
-        try:
-            payload = inbox.get_nowait()
-        except asyncio.QueueEmpty:
-            break
-        if payload.get("type") == "terminal_idle":
-            try:
-                items.append(_format_terminal_idle_item(payload))
-            except ValueError as exc:
-                _logger.warning(
-                    "malformed terminal-idle inbox item ignored: %s",
-                    exc,
-                    exc_info=True,
-                    extra={"session_id": conversation_id},
-                )
-                items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
-            continue
-        evaluation = await _evaluate_subagent_inbox_output(
-            payload,
-            server_client=server_client,
-            conversation_id=conversation_id,
-        )
-        items.append(_format_async_task_item(evaluation.payload))
-        if evaluation.retry_original:
-            retry_payloads.append(payload)
-        else:
-            await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    popped: list[_JsonObject] = []
+    cleanup_payloads: list[tuple[_JsonObject, _JsonObject]] = []
     from omnigent.runner import subagent_work as _subagent_work
+
+    try:
+        while not inbox.empty():
+            try:
+                payload = inbox.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            popped.append(payload)
+            if payload.get("type") == "terminal_idle":
+                try:
+                    items.append(_format_terminal_idle_item(payload))
+                except ValueError as exc:
+                    _logger.warning(
+                        "malformed terminal-idle inbox item ignored: %s",
+                        exc,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
+                continue
+            evaluation = await _evaluate_subagent_inbox_output(
+                payload,
+                server_client=server_client,
+                conversation_id=conversation_id,
+            )
+            items.append(_format_async_task_item(evaluation.payload))
+            if evaluation.retry_original:
+                retry_payloads.append(payload)
+            else:
+                cleanup_payloads.append((payload, evaluation.payload))
+        # Receipts are written only once every item is formatted, so a failure
+        # or cancellation mid-drain re-queues the items instead of losing them.
+        for original, cleanup_payload in cleanup_payloads:
+            await _cleanup_drained_subagent_work(cleanup_payload, server_client=server_client)
+            popped.remove(original)
+    except BaseException:
+        # Re-queue only items whose receipt was not written yet.
+        for payload in popped:
+            bounded_put(
+                inbox,
+                payload,
+                cap=INBOX_CAP,
+                what="sub-agent inbox",
+                session_id=conversation_id,
+                on_evict=_subagent_work.release_evicted_subagent_completion,
+            )
+        raise
 
     for payload in retry_payloads:
         bounded_put(

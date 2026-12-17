@@ -541,12 +541,12 @@ def test_session_another_session_starts_uses_the_creators_mode(
 
 @pytest.mark.parametrize(
     ("harness", "creator_harness"),
-    [("claude-native", "codex-native"), ("codex-native", None), (None, "codex-native")],
+    [("codex-native", None), (None, "codex-native"), ("cursor-native", "codex-native")],
 )
-def test_creator_mode_needs_the_same_harness(
+def test_creator_mode_needs_known_claude_or_codex_harnesses(
     harness: str | None, creator_harness: str | None
 ) -> None:
-    """Each harness has its own vocabulary, so a mode never carries across harnesses."""
+    """A harness outside Claude Code and Codex, or an unknown one, keeps its default."""
     creator = SimpleNamespace(
         labels={_CODEX_APPROVAL_MODE: "approve-for-me"},
         terminal_launch_args=_CODEX_ARGS["approve-for-me"],
@@ -555,6 +555,52 @@ def test_creator_mode_needs_the_same_harness(
         creator, harness=harness, creator_harness=creator_harness, on_creator_host=True
     )
     assert options is None
+
+
+@pytest.mark.parametrize(
+    ("creator_harness", "creator_labels", "harness", "expected"),
+    [
+        # An omitted mode follows the creator's concept into the child's vocabulary.
+        (
+            "codex-native",
+            {_CODEX_APPROVAL_MODE: "approve-for-me"},
+            "claude-native",
+            (["--permission-mode", "auto"], {}),
+        ),
+        (
+            "claude-native",
+            {_CLAUDE_PERMISSION_MODE: "auto"},
+            "codex-native",
+            (_CODEX_ARGS["approve-for-me"], {}),
+        ),
+        # Never widened: skipping, planning and read-only modes aren't carried over.
+        ("claude-native", {_CLAUDE_PERMISSION_MODE: "plan"}, "codex-native", None),
+        ("codex-native", {_CODEX_APPROVAL_MODE: "read-only"}, "claude-native", None),
+    ],
+)
+def test_creator_mode_carries_across_claude_and_codex_by_concept(
+    creator_harness: str,
+    creator_labels: dict[str, str],
+    harness: str,
+    expected: tuple[list[str] | None, dict[str, str]] | None,
+) -> None:
+    creator = SimpleNamespace(labels=creator_labels, terminal_launch_args=None)
+    options = creator_session_launch_options(
+        creator, harness=harness, creator_harness=creator_harness, on_creator_host=True
+    )
+    assert options == expected
+
+
+def test_creator_skipping_mode_is_not_carried_across_harnesses() -> None:
+    creator = SimpleNamespace(
+        labels={}, terminal_launch_args=["--permission-mode", "bypassPermissions"]
+    )
+    assert (
+        creator_session_launch_options(
+            creator, harness="codex-native", creator_harness="claude-native", on_creator_host=True
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

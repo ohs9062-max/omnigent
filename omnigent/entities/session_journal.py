@@ -359,6 +359,39 @@ def normalize_plan(
     return content
 
 
+# Fields Omnigent records about a delegated child; text values stay short.
+_DISPATCH_FIELDS: dict[str, frozenset[str]] = {
+    "dispatch": frozenset(
+        {"child", "agent", "title", "model", "reasoning_effort", "permission_mode"}
+        | {"instruction_chars"}
+    ),
+    "dispatch_result": frozenset(
+        {"child", "status", "duration_s", "input_tokens", "output_tokens", "total_tokens"}
+        | {"cost_usd", "output_chars", "retries"}
+    ),
+}
+DISPATCH_TEXT_MAX_CHARS = 200
+
+
+def normalize_dispatch(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
+    """Check a ``dispatch`` or ``dispatch_result`` entry; ``None`` values are dropped."""
+    unknown = set(content) - _DISPATCH_FIELDS[kind]
+    if unknown:
+        raise InvalidJournalEntryError(f"unknown {kind} fields: {', '.join(sorted(unknown))}")
+    fields: dict[str, Any] = {}
+    for name, value in content.items():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value[:DISPATCH_TEXT_MAX_CHARS]
+        elif isinstance(value, bool) or not isinstance(value, int | float):
+            raise InvalidJournalEntryError(f"{kind} field {name} must be text or a number")
+        fields[name] = value
+    if not isinstance(fields.get("child"), str):
+        raise InvalidJournalEntryError(f"a {kind} entry names its child session")
+    return fields
+
+
 def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
     """Check an entry's content for its kind and return the content to store.
 
@@ -386,6 +419,8 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             source=content.get("source", "agent"),
             description=content.get("description"),
         )
+    if kind in _DISPATCH_FIELDS:
+        return normalize_dispatch(kind, content)
     if kind in JOURNAL_KINDS:
         raise InvalidJournalEntryError(f"{kind} entries can't be written yet")
     raise InvalidJournalEntryError(f"kind must be one of {', '.join(JOURNAL_KINDS)}")

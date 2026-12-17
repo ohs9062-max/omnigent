@@ -1285,3 +1285,32 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
     """
     conv = _make_conv(id="fd996830e1375c7af31f7164fdab4de0", title="")
     assert _child_label(conv) == "fd996830e1375c7af31f7164fdab4de0"
+
+
+@pytest.mark.asyncio
+async def test_resolution_notice_skipped_for_closed_child(
+    conv_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A child closed before its approval resolves gets no resolution notice.
+
+    The notice would only cost the parent a model turn about a finished child.
+    """
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:gate", parent_conversation_id=parent.id
+    )
+    dispatch = _RecordingDispatch()
+    notifier = SubagentBlockNotifier(
+        conversation_store=conv_store,
+        wake_dispatch=dispatch,
+        loop=asyncio.get_event_loop(),
+    )
+
+    notifier.observe(child.id, _request_event("elicit_closed"))
+    await _wait_for_calls(dispatch, expected=1)
+    conv_store.update_conversation(child.id, archived=True)
+    notifier.observe(child.id, _resolved_event("elicit_closed", action="decline"))
+    await asyncio.sleep(0.3)  # let the resolve handler's thread-hop finish
+
+    assert len(dispatch.calls) == 1

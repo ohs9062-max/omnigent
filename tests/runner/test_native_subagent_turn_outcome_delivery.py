@@ -967,6 +967,6 @@ def test_corrected_completion_line_notes_superseded_cancellation() -> None:
     )
     silent = _format_async_task_item({**payload, "output": ""})
     assert silent == (
-        "[System: sub-agent task task1 completed — researcher:cite-check "
+        "[System: sub-agent task task1 incomplete — researcher:cite-check "
         "produced no output, superseding its earlier cancelled notice]"
     )
