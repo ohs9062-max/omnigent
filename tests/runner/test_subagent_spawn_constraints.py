@@ -430,3 +430,44 @@ async def test_existing_child_rejects_budget_and_effort_changes(
     assert "existing session" in output or "already exists" in output
     assert not any(method in {"POST", "PATCH"} for method, _path in requests)
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_cost_budget_registration_failure_does_not_start_child() -> None:
+    """A 503 on the budget policy deletes the child and sends no start event."""
+    writes: list[tuple[str, dict[str, Any]]] = []
+    deletes: list[str] = []
+    base = _new_child_handler(writes=writes)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/policies"):
+            return httpx.Response(503, text="unavailable")
+        if request.method == "DELETE":
+            deletes.append(request.url.path)
+            return httpx.Response(204)
+        return base(request)
+
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_send",
+            arguments=json.dumps(
+                {
+                    "agent": "worker",
+                    "title": "budgeted",
+                    "args": {"input": "do work", "cost_budget": {"max_cost_usd": 1}},
+                }
+            ),
+            server_client=server_client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            session_inbox=inbox,
+        )
+
+    assert output.startswith("Error: sub-agent not started")
+    assert "503" in output
+    assert not [p for p, _ in writes if p.endswith("/events")]
+    assert deletes == [f"/v1/sessions/{_CHILD_SESSION}"]
+    assert subagent_work.get_subagent_work(_CHILD_SESSION) is None
