@@ -168,6 +168,6 @@ TH에서 반복된 문제는 지시 미이행, 조사·검증 생략, 문서 미
 | `feature-map/README.md`, 관련 기능 지도 | 사용자 기능 검증 전 |
 | `omnigent/resources/skills/`, `dev/` | 해당 기능·개발 에이전트 실행 전 필요한 Skill만 |
 | `design/analysis/harness재정의.md`, `design/analysis/요구사항.md` | 원래 사용자 목적·174개 요구사항 원문 확인 필요 시 |
-| `design/analysis/` 의 `Omnigent-조사보고서.md`, `Omnigent-장애재발조사.md`, `Sol-Medium-인계.md`, `harness-contracts.md`, `harness-engine.md`, `harness-legacy.md` | 근거·이력 확인 필요 시만 |
+| `design/analysis/` 의 `Omnigent-조사보고서.md`, `Omnigent-장애재발조사.md`, `Sol-Medium-인계.md`, `harness-contracts.md`, `harness-engine.md`, `harness-legacy.md`, `기록전달검증.md` | 근거·이력 확인 필요 시만 |
 
 기존 루트 조사 파일의 위치는 첨부 문서에 적힌 경로를 유지한다. 실제 이동 여부가 확인되면 지도만 갱신한다. 상세 설계는 기존 Omnigent 문서와 중복하지 않고 변경분 중심으로 작성한다. 동일 버전의 불필요한 재열람은 줄이되 관련 문서 변경·근거 부족 시 재열람한다. 구현 변경 시 관련 요구사항·설계·검증 근거를 갱신하고, 실제 결정이 있을 때만 결정 이력을 추가한다. 문서 읽기 강제의 실제 실행 여부는 별도로 검증한다.
