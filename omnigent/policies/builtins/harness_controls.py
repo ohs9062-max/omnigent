@@ -154,7 +154,7 @@ def _push_decision(rest: list[str]) -> _Json:
     return _decision("ASK", "git push publishes commits to a remote; needs your approval.")
 
 
-def _git_decision(sub: str, rest: list[str], on_main: bool) -> _Json | None:
+def _git_decision(sub: str, rest: list[str]) -> _Json | None:
     """Decision for one ``git <sub> <rest>`` statement, or ``None`` when it is not gated."""
     if sub in ("commit", "push") and (
         "--no-verify" in rest or (sub == "commit" and _short_flag_in(rest, "n"))
@@ -162,13 +162,8 @@ def _git_decision(sub: str, rest: list[str], on_main: bool) -> _Json | None:
         return _decision("DENY", "--no-verify skips the repository's hooks; run them instead.")
     if sub == "push":
         return _push_decision(rest)
-    if sub in ("merge", "rebase") and not {"--abort", "--continue", "--quit", "--skip"} & set(
-        rest
-    ):
-        operands = [t for t in rest if not t.startswith("-")]
-        rebases_main = sub == "rebase" and len(operands) >= 2 and operands[-1] in _MAIN_BRANCHES
-        if rebases_main or on_main:
-            return _decision("ASK", f"git {sub} changes main/master; needs your approval.")
+    if sub in ("merge", "rebase"):
+        return _decision("ASK", f"git {sub} changes history; needs your approval.")
     if sub == "reset" and "--hard" in rest:
         return _decision("ASK", "git reset --hard discards work; needs your approval.")
     if sub == "config" and {"--global", "--system"} & set(rest):
@@ -250,8 +245,6 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
     Gate the shell commands AGENTS.md requires approval for; DENY hook bypass and main force-push.
 
     DENY beats ASK across the whole command, so ``cd x && git push --no-verify`` is DENY.
-    A merge/rebase counts as onto main only when the same command checks main out first, or
-    rebases main itself: the policy event carries no cwd, so a bare merge is not caught.
     """
     name, args = _tool_call(event)
     command = args.get("command")
@@ -260,26 +253,18 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
     if not any(hint in command for hint in _RISKY_HINT_TOKENS):
         return None
     heads: list[tuple[list[str], int, str]] = []
-    on_main = False
     for argv in _shell_statements(command):
         index = _command_index_after_shell_prefixes(argv)
         if index >= len(argv):
             continue
         head = argv[index].rsplit("/", 1)[-1]
         heads.append((argv, index, head))
-        sub_at = _git_subcommand(argv, index) if head == "git" else None
-        if sub_at is not None and argv[sub_at] in ("checkout", "switch"):
-            on_main = on_main or (
-                argv[-1] in _MAIN_BRANCHES and not {"-b", "-B", "-c", "-C"} & set(argv[sub_at:])
-            )
     ask: _Json | None = None
     for argv, index, head in heads:
         sub_at = _git_subcommand(argv, index) if head == "git" else None
         if head == "git":
             decision = (
-                _git_decision(argv[sub_at], argv[sub_at + 1 :], on_main)
-                if sub_at is not None
-                else None
+                _git_decision(argv[sub_at], argv[sub_at + 1 :]) if sub_at is not None else None
             )
         else:
             decision = _other_decision(head, argv[index + 1 :], argv)

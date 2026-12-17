@@ -204,6 +204,23 @@ def test_shell_rule_asks_for_approval_required_actions(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "git merge feature",
+        "git rebase main",
+        "git merge --abort",
+        "git checkout -b feature main && git merge x",
+        "git -C dir push --force",
+        "git push --force-with-lease origin feature",
+        "echo ok && git -C dir rebase 'feature x'",
+        "git -C dir push origin 'HEAD:feature'",
+    ],
+)
+def test_git_operations_require_approval(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "ASK"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "git push --no-verify origin x",
         "git commit --no-verify -m wip",
         "git commit -n -m wip",
@@ -216,6 +233,7 @@ def test_shell_rule_asks_for_approval_required_actions(command: str) -> None:
         "git push origin :main",
         "git push -uf origin refs/heads/main",
         "ls && git push --force origin main",
+        "git -C dir push origin '+HEAD:main'",
     ],
 )
 def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None:
@@ -229,10 +247,6 @@ def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None
         "git commit -m 'fix: note about --no-verify'",
         "git commit -mnote",
         "git log --oneline | head",
-        "git merge feature",  # current branch unknown to the policy
-        "git rebase main",
-        "git merge --abort",
-        "git checkout -b feature main && git merge x",
         "git reset --soft HEAD~1",
         "git config --global --get user.name",
         "git config --global --list",
