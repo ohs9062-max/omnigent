@@ -828,12 +828,35 @@ class _ZygoteServer:
             self._exit_codes.pop(harness_pid, None)
             if harness_pid in self._live:
                 self._orphaned.add(harness_pid)
+                self._terminate_descendants(harness_pid)
                 # Signal the pid, never the group: everything the zygote forks
                 # shares the zygote's group, so a killpg would take it down too.
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.kill(harness_pid, signal.SIGTERM)
         with contextlib.suppress(OSError):
             conn.close()
+
+    def _terminate_descendants(self, harness_pid: int) -> None:
+        """SIGTERM a dropped runner's harness descendants when harness controls apply.
+
+        :param harness_pid: Live harness pid whose process subtree should end.
+        """
+        from omnigent.policies.builtins.harness_controls import harness_controls_apply
+
+        if not harness_controls_apply():
+            return
+        try:
+            import psutil
+
+            children = psutil.Process(harness_pid).children(recursive=True)
+        except Exception:  # noqa: BLE001 - best effort; the harness itself is still signalled
+            return
+        # Never signal the zygote or a pid it tracks as its own child.
+        protected = {os.getpid(), *self._live}
+        for child in children:
+            if child.pid not in protected:
+                with contextlib.suppress(Exception):
+                    child.terminate()
 
 
 def _send(control_sock: socket.socket, payload: dict[str, Any]) -> None:

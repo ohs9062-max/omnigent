@@ -1052,6 +1052,37 @@ async def test_layer2_failure_falls_back_to_layer3(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+async def test_layer2_failure_still_enforces_the_token_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the summarizer down, Layer 3 still returns messages within the budget (HK-09)."""
+
+    async def _raise(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RetryableLLMError("LLM unavailable", code="503")
+
+    monkeypatch.setattr("omnigent.runtime.compaction.summarize_history", _raise)
+    history = [item for n in range(6) for item in (_user_msg(f"u{n}"), _assistant_msg(f"a{n}"))]
+    messages = [
+        m for _ in range(6) for m in (_user_msg_dict("word " * 400), _assistant_msg_dict())
+    ]
+
+    result = await compact(
+        messages,
+        history,
+        config=CompactionConfig(trigger_threshold=0.8, recent_window=1),
+        context_window=2000,
+        system_token_budget=0,
+        model="openai/gpt-4o",
+        task_id="task_budget",
+        llm_client=_RaisesIfCalled(),
+    )
+
+    assert result.summary_metadata is None
+    assert count_tokens(messages, "openai/gpt-4o") > 1600
+    assert count_tokens(result.messages, "openai/gpt-4o") <= 1600
+
+
+@pytest.mark.asyncio
 async def test_summarize_history_returns_text_and_token_count() -> None:
     """summarize_history calls the LLM and returns text + token_count > 0."""
     summary_text = "Summary of earlier conversation context."
