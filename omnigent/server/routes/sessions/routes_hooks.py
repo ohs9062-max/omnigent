@@ -115,6 +115,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ElicitationRequestParams,
 )
+from omnigent.server.stop_gate import evaluate_stop_gate
 from omnigent.spec.types import (
     Phase,
     PolicyAction,
@@ -129,6 +130,8 @@ from omnigent.stores.policy_store import PolicyStore
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
 # Configuration paths covered by the Claude-native edit guard.
+# Wire type of the native Stop hook's gate query on the policy evaluate route.
+_STOP_GATE_WIRE_TYPE = "STOP_GATE"
 _CLAUDE_CONFIG_EDIT_DIRS = frozenset({"agents", "skills", "commands", "hooks", "output-styles"})
 _CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
 # A config-edit card waits this long, then resolves to a deny. The usual day-long wait
@@ -1100,6 +1103,19 @@ def register_hooks_routes(
         PolicyAction.ASK: "POLICY_ACTION_ASK",
     }
 
+    async def _evaluate_stop_gate(session_id: str, known: Conversation | None) -> Response:
+        """Answer a native Stop hook: DENY with the reasons, else ALLOW."""
+        conv = known or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        reasons = (
+            await asyncio.to_thread(evaluate_stop_gate, conversation_store, conv) if conv else []
+        )
+        body = (
+            {"result": "POLICY_ACTION_DENY", "reason": "; ".join(reasons)}
+            if reasons
+            else {"result": "POLICY_ACTION_ALLOW"}
+        )
+        return Response(content=json.dumps(body), media_type="application/json")
+
     # ── POST /sessions/{session_id}/policies/evaluate ─────────────
 
     @router.post(
@@ -1189,6 +1205,8 @@ def register_hooks_routes(
                 f"Policy evaluate 'event.type' must be a string; got {type(event_type).__name__}.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if event_type == _STOP_GATE_WIRE_TYPE:
+            return await _evaluate_stop_gate(session_id, access.conversation)
         schema = _PHASE_SCHEMA_BY_WIRE_TYPE.get(event_type or "")
         if schema is None:
             raise OmnigentError(

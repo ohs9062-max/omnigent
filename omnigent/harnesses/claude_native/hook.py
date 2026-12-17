@@ -215,9 +215,102 @@ def main(argv: list[str] | None = None) -> int:
     output = record_hook_payload(
         Path(args.bridge_dir), payload, conversation_url=args.conversation_url
     )
+    if output is None and payload.get("hook_event_name") == "Stop":
+        output = stop_gate_output(Path(args.bridge_dir), payload)
     if output is not None:
         print(json.dumps(output))
     return 0
+
+
+_STOP_GATE_STATE_FILE = "stop_gate_blocks.json"
+_STOP_GATE_MAX_BLOCKS = 2
+_STOP_GATE_DEADLINE_S = 8.0
+
+
+def stop_gate_output(bridge_dir: Path, payload: dict[str, object]) -> dict[str, object] | None:
+    """
+    Ask the server whether this Stop must be blocked (harness control P0-4/5/6).
+
+    The server answers DENY with reasons only when ``harness_controls`` applies. A
+    block is ``{"decision": "block", "reason": ...}``, the shape Claude Code reads
+    from a Stop hook. The same reasons block at most twice, then the stop passes and
+    is logged as unresolved. Any failure passes the stop.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :param payload: The Stop hook payload.
+    :returns: The block output, or ``None`` to let Claude stop.
+    """
+    state_file = bridge_dir / _STOP_GATE_STATE_FILE
+    try:
+        if payload.get("is_interrupt") is True:
+            return None
+        reason = _stop_gate_reason(bridge_dir)
+        if not reason:
+            state_file.unlink(missing_ok=True)
+            return None
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+        count = state.get("count", 0) if state.get("reason") == reason else 0
+        if count >= _STOP_GATE_MAX_BLOCKS:
+            state_file.unlink(missing_ok=True)
+            print(
+                f"omnigent stop gate: unresolved after {count} blocks: {reason}", file=sys.stderr
+            )
+            return None
+        state_file.write_text(json.dumps({"reason": reason, "count": count + 1}), encoding="utf-8")
+        return {"decision": "block", "reason": f"Do not stop yet: {reason}"}
+    except Exception as exc:  # noqa: BLE001 - the gate must never break a stop.
+        print(f"omnigent stop gate: not blocking, evaluation failed: {exc}", file=sys.stderr)
+        return None
+
+
+def _stop_gate_reason(bridge_dir: Path) -> str | None:
+    """Return the server's block reason for this session, or ``None`` when it allows."""
+    from omnigent.native.native_policy_hook import (
+        policy_hook_reauth,
+        post_evaluate_with_retry,
+        read_relay_policy_config,
+        relay_policy_evaluate_url,
+    )
+
+    session_id = read_active_session_id(bridge_dir)
+    if not session_id:
+        return None
+    relay = read_relay_policy_config(bridge_dir)
+    reauth = None
+    if relay is not None and relay[2] == session_id:
+        url = relay_policy_evaluate_url(relay[0])
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {relay[1]}"}
+    else:
+        config = read_permission_hook_config(bridge_dir)
+        server_url = config.get("ap_server_url")
+        if not isinstance(server_url, str) or not server_url:
+            return None
+        headers = {}
+        raw_headers = config.get("ap_auth_headers")
+        if isinstance(raw_headers, dict):
+            headers = {str(k): str(v) for k, v in raw_headers.items()}
+        _merge_identity_headers(headers, server_url)
+        url = f"{server_url.rstrip('/')}/v1/sessions/{url_component(session_id)}/policies/evaluate"
+        reauth = policy_hook_reauth(server_url, headers)
+    resp, error = post_evaluate_with_retry(
+        url,
+        headers,
+        {"event": {"type": "STOP_GATE", "data": {}, "context": {}}},
+        5.0,
+        "stop gate",
+        reauth=reauth,
+        absolute_deadline=time.monotonic() + _STOP_GATE_DEADLINE_S,
+    )
+    if resp is None:
+        raise RuntimeError(error or "no response")
+    verdict = resp.json()
+    if verdict.get("result") != "POLICY_ACTION_DENY":
+        return None
+    reason = verdict.get("reason")
+    return reason if isinstance(reason, str) and reason else None
 
 
 def record_hook_payload(
