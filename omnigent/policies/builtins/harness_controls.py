@@ -31,11 +31,6 @@ _Json: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 _ALLOW: _Json = {"result": "ALLOW"}
 
 
-def harness_controls_stamped() -> bool:
-    """Return whether the server applied controls to this session."""
-    return os.environ.get("OMNIGENT_HARNESS_CONTROLS") == "1"
-
-
 def harness_controls_apply(*label_maps: Mapping[str, str] | None) -> bool:
     """
     Whether harness controls apply to a session: flag on and no label opts it out.
