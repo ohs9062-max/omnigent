@@ -8,6 +8,7 @@ rule. New P0 rules are added to ``_RULES`` only.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Mapping
 from typing import Any, TypeAlias
 
@@ -43,6 +44,11 @@ def harness_controls_apply(*label_maps: Mapping[str, str] | None) -> bool:
         labels is not None and labels.get(HARNESS_CONTROLS_LABEL_KEY) == "off"
         for labels in label_maps
     )
+
+
+def harness_controls_stamped() -> bool:
+    """Whether the server stamped this process's environment as under harness controls."""
+    return os.environ.get("OMNIGENT_HARNESS_CONTROLS") == "1"
 
 
 def _deny_approval_skipping_spawn(name: str, args: _Json) -> _Json | None:
