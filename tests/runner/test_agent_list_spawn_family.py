@@ -264,3 +264,51 @@ def test_original_request_block_omitted_without_user_message(
     _history(monkeypatch, [_user("[System: wake]"), {"type": "message", "role": "assistant"}])
     assert tool_dispatch._original_request_block("conv_parent") == ""
     assert tool_dispatch._original_request_block("conv_unknown") == ""
+
+
+@pytest.mark.asyncio
+async def test_managed_initial_input_and_config_path_first_message_carry_original_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _history(monkeypatch, [_user("fix the bug", "item_2")])
+    block = tool_dispatch._original_request_block("conv_parent")
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(
+                200, json={"request_managed_sandbox_host_id": True, "sibling_sessions": True}
+            )
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(201, json={"id": "conv_m", "agent_id": "worker"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        await tool_dispatch.execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "worker", "placement": "managed", "message": "Go"}),
+            server_client=client,
+            conversation_id="conv_parent",
+        )
+    sent = seen["body"]["initial_input"]["data"]["content"][0]["text"]
+    assert sent == "Go" + block
+
+    # config_path creates reach the same finalizer with the first message.
+    captured: list[str] = []
+
+    async def fake_send(child_id: str, text: str, **_kw: Any) -> str:
+        captured.append(text)
+        return json.dumps({"status": "queued"})
+
+    monkeypatch.setattr(tool_dispatch, "_send_to_existing_session", fake_send)
+    await tool_dispatch._finalize_created_session(
+        {"id": "conv_c", "status": "created"},
+        conversation_id="conv_parent",
+        agent_id="ag_x",
+        title="t",
+        message="Go",
+        server_client=client,
+        publish_event=None,
+    )
+    assert captured == ["Go" + block]

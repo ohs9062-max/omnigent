@@ -3294,7 +3294,7 @@ async def _execute_subagent_tool(
         created_child = True
 
         # Attach a subagent_cost_budget policy to the child when requested.
-        # Non-fatal: the child session is still usable without the budget.
+        # Fail closed: a requested budget that cannot be set must not start the child.
         if cost_budget is not None:
             policy_body = {
                 "name": "__subagent_cost_budget",
@@ -3303,6 +3303,7 @@ async def _execute_subagent_tool(
                 "factory_params": cost_budget,  # Dict with max_cost_usd and/or ask_thresholds_usd
                 "enabled": True,
             }
+            budget_error: str | None = None
             try:
                 pol_resp = await server_client.post(
                     f"{_session_url(child_session_id)}/policies",
@@ -3310,18 +3311,23 @@ async def _execute_subagent_tool(
                     timeout=10.0,
                 )
                 if pol_resp.status_code >= 400:
-                    _logger.warning(
-                        "failed to set subagent_cost_budget policy on child %s: %s %s",
-                        child_session_id,
-                        pol_resp.status_code,
-                        pol_resp.text[:200],
-                    )
-            except httpx.HTTPError:
+                    budget_error = f"{pol_resp.status_code} {pol_resp.text[:200]}"
+            except httpx.HTTPError as exc:
+                budget_error = f"{type(exc).__name__}: {exc}"
+            if budget_error is not None:
                 _logger.warning(
-                    "failed to set subagent_cost_budget policy on child %s",
+                    "failed to set subagent_cost_budget policy on child %s: %s",
                     child_session_id,
-                    exc_info=True,
+                    budget_error,
                 )
+                teardown_warning = await _teardown_failed_child(
+                    server_client, child_session_id, created_child=True
+                )
+                error = (
+                    "Error: sub-agent not started: could not set the requested "
+                    f"cost budget ({budget_error})"
+                )
+                return f"{error}\n{teardown_warning}" if teardown_warning else error
 
     # Publish session.created on the parent's SSE stream so the
     # REPL debug panel and any client subscribers discover the
@@ -4163,7 +4169,12 @@ async def _execute_session_create(
                     "type": "message",
                     "data": {
                         "role": "user",
-                        "content": [{"type": "input_text", "text": message}],
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": _with_original_request(message, conversation_id),
+                            }
+                        ],
                     },
                 }
     unconfirmed_creation = {

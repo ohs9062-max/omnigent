@@ -377,3 +377,61 @@ async def test_journal_write_failure_does_not_block_delegation(
     assert [i.data.event_type for i in store.list_items(parent.id).data] == [
         "session.subagent.delegated"
     ]
+
+
+@pytest.mark.asyncio
+async def test_native_child_return_is_journaled_once_after_runner_skip(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id, title="r:Audit")
+    monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", Mock())
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._native_pane_harness",
+        lambda _c: "claude-native",
+    )
+    store.append(
+        child.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="assistant", agent="a", content=[{"type": "output_text", "text": "ok"}]
+                ),
+            )
+        ],
+    )
+    # The runner's prompt-delivery ack is skipped; the forwarder's signal lands it.
+    await record_subagent_activity(
+        child.id, "returned", store, status="completed", from_runner=True
+    )
+    assert [e.kind for e in _journal(store, parent.id)] == []
+    for _ in range(2):
+        await record_subagent_activity(child.id, "returned", store, status="completed")
+    assert [e.kind for e in _journal(store, parent.id)] == ["dispatch_result"]
+
+
+@pytest.mark.asyncio
+async def test_journal_entry_lands_on_retry_after_failed_write(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.session_journal_store import SessionJournalStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id, title="r:Audit")
+    monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", Mock())
+    real_append = SessionJournalStore.append
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("journal down")
+
+    monkeypatch.setattr(SessionJournalStore, "append", boom)
+    await record_subagent_activity(child.id, "delegated", store)
+    assert _journal(store, parent.id) == []
+    monkeypatch.setattr(SessionJournalStore, "append", real_append)
+    await record_subagent_activity(child.id, "delegated", store)
+    await record_subagent_activity(child.id, "delegated", store)
+    assert [e.kind for e in _journal(store, parent.id)] == ["dispatch"]
