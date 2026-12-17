@@ -82,3 +82,19 @@ def test_unreadable_target_env_counts_as_unstamped(monkeypatch) -> None:
     finally:
         if process_alive(child_pid):
             os.kill(child_pid, 9)
+
+
+def test_runner_socket_eof_does_not_prove_runner_exit(monkeypatch) -> None:
+    daemon, daemon_peer = socket.socketpair()
+    runner, runner_peer = socket.socketpair()
+    server = _ZygoteServer(daemon)
+    calls = []
+    monkeypatch.setattr(server, "_drop_runner", lambda conn, **kwargs: calls.append(kwargs))
+    try:
+        runner_peer.close()
+        assert server._on_readable(runner, "runner")
+        assert calls == [{"terminate_descendants": False}]
+    finally:
+        runner.close()
+        daemon.close()
+        daemon_peer.close()

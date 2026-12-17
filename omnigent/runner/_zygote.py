@@ -604,7 +604,7 @@ class _ZygoteServer:
         if not chunk:
             if role == "daemon":
                 return False  # daemon gone -> exit; children reparent + self-die
-            self._drop_runner(conn)
+            self._drop_runner(conn, terminate_descendants=False)
             return True
         buf = self._buffers[conn.fileno()]
         buf.extend(chunk)
