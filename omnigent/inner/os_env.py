@@ -24,7 +24,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
@@ -350,6 +350,10 @@ class OSEnvironment(ABC):
 
     spec: OSEnvSpec
     cwd: Path
+
+    def take_background(self) -> dict[int, float]:
+        """Return and clear background processes (pid -> start stamp) left by shell commands."""
+        return {}
 
     @abstractmethod
     async def read(
@@ -1332,6 +1336,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     _owns_copy_on_write: bool = False
     _relaunch_when_stale: bool = False
     _disposable_shell: bool = False
+    _background: dict[int, float] = field(default_factory=dict)
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
@@ -1339,6 +1344,10 @@ class CallerProcessOSEnvironment(OSEnvironment):
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
         return self._copy_on_write_environment
+
+    def take_background(self) -> dict[int, float]:
+        background, self._background = self._background, {}
+        return background
 
     def prepare_sandbox(self, policy: SandboxPolicy) -> None:
         if self._copy_on_write_environment is not None:
@@ -1450,18 +1459,22 @@ class CallerProcessOSEnvironment(OSEnvironment):
             if max_output is not None and (not isinstance(max_output, int) or max_output < 1):
                 return {"error": "max_output must be >= 1"}
             standalone = StandaloneShellRequest()
-            return await run_shell_worker(
-                standalone,
-                functools.partial(
-                    self._helper.standalone_shell,
-                    command,
-                    resolved_timeout if isinstance(resolved_timeout, int) else 120,
-                    min(
-                        max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS, 5_000_000
-                    ),
+            try:
+                return await run_shell_worker(
                     standalone,
-                ),
-            )
+                    functools.partial(
+                        self._helper.standalone_shell,
+                        command,
+                        resolved_timeout if isinstance(resolved_timeout, int) else 120,
+                        min(
+                            max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS,
+                            5_000_000,
+                        ),
+                        standalone,
+                    ),
+                )
+            finally:
+                self._background.update(standalone.survivors)
         request: dict[str, object] = {
             "op": "shell",
             "command": command,

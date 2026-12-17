@@ -593,6 +593,17 @@ def _retire_closed_terminal_poller(
         poller.retire()
 
 
+def _end_background(identities: dict[int, float]) -> list[int]:
+    """SIGTERM then SIGKILL the still-matching processes; return the pids that were alive."""
+    from omnigent.inner import _proc
+
+    alive = {p: t for p, t in identities.items() if _proc.process_create_time(p) == t}
+    _proc._signal_identities(alive, force=False)
+    time.sleep(0.5 if alive else 0)
+    _proc._signal_identities(alive, force=True)
+    return sorted(alive)
+
+
 class SessionResourceRegistry:
     """Runner-side registry that owns session-scoped resources.
 
@@ -636,6 +647,10 @@ class SessionResourceRegistry:
         self._client_surfaces: dict[str, str] = {}
         self._execution_sources: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
+        # Background processes (pid -> start stamp) a session's shell commands left alive,
+        # ended only at session cleanup; sessions labelled keep_background are exempt.
+        self._background: dict[str, dict[int, float]] = {}
+        self._keep_background: set[str] = set()
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
         self._terminal_lifecycles: dict[tuple[str, str], TerminalLifecycle] = {}
@@ -704,6 +719,17 @@ class SessionResourceRegistry:
             self._client_surfaces[session_id] = (
                 surface if surface is not None and surface in CLIENT_SURFACES else "unknown"
             )
+
+    def set_keep_background(self, session_id: str, keep: bool) -> None:
+        """Exempt (or re-include) a session from background-process cleanup at close."""
+        with self._lock:
+            (self._keep_background.add if keep else self._keep_background.discard)(session_id)
+
+    def note_background(self, session_id: str, identities: dict[int, float]) -> None:
+        """Remember background processes a shell command left behind; never kills them."""
+        if identities:
+            with self._lock:
+                self._background.setdefault(session_id, {}).update(identities)
 
     def client_surface(self, session_id: str) -> str:
         """Return the session's creating interface, e.g. ``"web"``, or ``"unknown"``."""
@@ -2851,6 +2877,10 @@ class SessionResourceRegistry:
             self._execution_sources.pop(session_id, None)
             primary = self._primary_envs.pop(session_id, None)
             self._primary_env_specs.pop(session_id, None)
+            background = self._background.pop(session_id, {})
+            if session_id in self._keep_background:
+                self._keep_background.discard(session_id)
+                background = {}
             tool_lease = self._tool_envs.pop(session_id, None)
             # A leased environment is closed by its holder on release.
             tool_env = tool_lease.environment if tool_lease and not tool_lease.leased else None
@@ -2898,6 +2928,12 @@ class SessionResourceRegistry:
                     component,
                     session_id,
                 )
+        if background:
+            ended = await asyncio.to_thread(_end_background, background)
+            _logger.info(
+                "session close ended background processes",
+                extra={"session_id": session_id, "background_pids": ended},
+            )
         if skills_directory is not None:
             try:
                 await run_sync_cleanup(

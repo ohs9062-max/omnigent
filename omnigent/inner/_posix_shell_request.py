@@ -21,13 +21,25 @@ from pathlib import Path
 
 from . import _posix_shell_bootstrap
 from ._bounded_output import BoundedPipeCapture
-from ._proc import kill_tree, refresh_process_tree, remember_process_group
+from ._proc import (
+    command_groups,
+    kill_tree,
+    refresh_process_tree,
+    remember_process_group,
+    surviving_identities,
+)
 from ._shell_request import RequestCancelled, ShellRequestResult
 from .sandbox import SandboxPolicy, get_backend
 
 _POLL_S = 0.05
 _STARTUP_TIMEOUT_S = 10.0
 _DRAIN_TIMEOUT_S = 2.0
+
+
+def _controls_stamped() -> bool:
+    from omnigent.policies.builtins.harness_controls import harness_controls_stamped
+
+    return harness_controls_stamped()
 
 
 def supports_standalone_shell(policy: SandboxPolicy) -> bool:
@@ -72,6 +84,8 @@ class StandaloneShellRequest:
     def __init__(self) -> None:
         self.cancelled = threading.Event()
         self._admitted = False
+        # Background processes (pid -> start stamp) a stamped, successful command left alive.
+        self.survivors: dict[int, float] = {}
 
     @property
     def admitted(self) -> bool:
@@ -194,6 +208,7 @@ class StandaloneShellRequest:
         if len(configuration) > _posix_shell_bootstrap._MAX_CONFIG_BYTES:
             raise ValueError("Shell request configuration is too large")
         process = None
+        groups: list[int] | None = None  # set only when harness controls are stamped
         capture = None
         encoding = None
         exit_code = None
@@ -252,6 +267,8 @@ class StandaloneShellRequest:
                     raise OSError("Shell bootstrap returned an invalid encoding") from exc
                 # The separate command leader already exists behind its admission gate.
                 refresh_process_tree(process)
+                if _controls_stamped():
+                    groups = command_groups(process)
                 capture = BoundedPipeCapture(
                     process.stdout, process.stderr, encoding=encoding, max_chars=max_output
                 )
@@ -305,6 +322,8 @@ class StandaloneShellRequest:
                             except BaseException:
                                 _stop_launcher(process)
                                 raise
+                            if groups is not None:
+                                self.survivors = surviving_identities(process, groups)
                         else:
                             try:
                                 if not policy.active:

@@ -79,6 +79,8 @@ ZYGOTE_HARNESS_FD_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD"
 # watchdog probes the runner pid explicitly rather than trusting os.getppid()
 # (which is the zygote, not the runner, for a zygote-forked harness).
 ZYGOTE_HARNESS_FORKED_ENV_VAR = "OMNIGENT_HARNESS_ZYGOTE_FORKED"
+# Per-session stamp the server puts in a harness env (see harness_controls_stamped).
+_HARNESS_CONTROLS_ENV = "OMNIGENT_HARNESS_CONTROLS"
 # Test-only seam: when present in a fork payload, the child exits with this code
 # instead of running the real runner. Never set in production launches.
 _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_TEST_CHILD_EXIT"
@@ -837,19 +839,21 @@ class _ZygoteServer:
             conn.close()
 
     def _terminate_descendants(self, harness_pid: int) -> None:
-        """SIGTERM a dropped runner's harness descendants when harness controls apply.
+        """SIGTERM a dropped runner's harness descendants when the session is stamped.
+
+        Reached only after the runner's control socket hit EOF; the runner never
+        reconnects it (the client has no reconnect path), so this is a real exit.
 
         :param harness_pid: Live harness pid whose process subtree should end.
         """
-        from omnigent.policies.builtins.harness_controls import harness_controls_apply
-
-        if not harness_controls_apply():
-            return
         try:
             import psutil
 
-            children = psutil.Process(harness_pid).children(recursive=True)
-        except Exception:  # noqa: BLE001 - best effort; the harness itself is still signalled
+            proc = psutil.Process(harness_pid)
+            if proc.environ().get(_HARNESS_CONTROLS_ENV) != "1":
+                return
+            children = proc.children(recursive=True)
+        except Exception:  # noqa: BLE001 - unreadable env counts as unstamped; harness still signalled
             return
         # Never signal the zygote or a pid it tracks as its own child.
         protected = {os.getpid(), *self._live}

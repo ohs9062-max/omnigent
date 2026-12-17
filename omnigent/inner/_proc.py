@@ -353,6 +353,42 @@ def _signal_identities(identities: dict[int, float], *, force: bool) -> None:
             continue
 
 
+def command_groups(process: _ProcessLike) -> list[int]:
+    """Return process-group ids led by observed descendants of *process* (e.g. a shell command)."""
+    try:
+        observed = list(_owned_process_identities.get(process, {}))
+    except TypeError:
+        return []
+    groups = []
+    for pid in observed:
+        with suppress(OSError):
+            if pid != process.pid and os.getpgid(pid) == pid:
+                groups.append(pid)
+    return groups
+
+
+def surviving_identities(process: _ProcessLike, groups: Sequence[int] = ()) -> dict[int, float]:
+    """Return live descendants of *process* observed earlier, plus members of *groups*.
+
+    Used after a successful command to learn which background processes it left behind;
+    group members catch ones started between two observations.
+    """
+    try:
+        observed = dict(_owned_process_identities.get(process, {}))
+    except TypeError:
+        observed = {}
+    if groups:
+        for proc in psutil.process_iter():
+            with suppress(psutil.Error, OSError):
+                if os.getpgid(proc.pid) in groups:
+                    observed[proc.pid] = _process_start_stamp(proc)
+    return {
+        pid: stamp
+        for pid, stamp in observed.items()
+        if pid > 1 and pid not in (process.pid, os.getpid()) and process_create_time(pid) == stamp
+    }
+
+
 def _identity_in_group(identities: dict[int, float], pgid: int) -> bool:
     """Whether the group still contains at least one identity we observed."""
     if _getpgid_fn is None:
