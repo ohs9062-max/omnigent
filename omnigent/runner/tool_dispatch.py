@@ -10154,6 +10154,8 @@ async def _execute_os_env_tool(
                 )
         else:
             return f"Error: {tool_name} not implemented"
+        if resource_registry is not None and conversation_id is not None:
+            resource_registry.note_background(conversation_id, os_env.take_background())
         # Isolated requests publish an exit status only after their owned lifetimes retire.
         command_exited = (
             isolated_shell

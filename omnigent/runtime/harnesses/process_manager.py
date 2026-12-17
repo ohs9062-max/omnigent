@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
@@ -1764,10 +1765,20 @@ async def sweep_orphaned_harness_processes(*, tmp_parent: Path | None = None) ->
 
 
 async def _kill_orphan_runners(instance_dir: Path) -> None:
-    """Terminate runner processes whose sockets live under *instance_dir*."""
+    """Terminate runner processes holding sockets under *instance_dir*, and their descendants."""
     all_pids: set[int] = set()
+    # Walk descendants before signalling: once a runner dies its children re-parent to init.
+    # (pid, start stamp) pairs keep a recycled PID from being signalled on escalation.
+    descendants: dict[int, float] = {}
+    try:
+        protected = {os.getpid(), *(p.pid for p in psutil.Process().parents())}
+    except psutil.Error:
+        return
     for socket_file in instance_dir.glob("conv-*.sock"):
         for pid in await _pids_holding_socket(socket_file):
+            if pid in protected:
+                continue
+            descendants.update(_orphan_descendants(pid))
             try:
                 os.kill(pid, signal.SIGTERM)
                 all_pids.add(pid)
@@ -1781,6 +1792,7 @@ async def _kill_orphan_runners(instance_dir: Path) -> None:
 
     if not all_pids:
         return
+    _proc._signal_identities(descendants, force=False)
     await asyncio.sleep(_ORPHAN_SIGTERM_GRACE_S)
     for pid in all_pids:
         if not _pid_alive(pid):
@@ -1791,6 +1803,27 @@ async def _kill_orphan_runners(instance_dir: Path) -> None:
         )
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    survivors = {
+        pid: stamp
+        for pid, stamp in descendants.items()
+        if pid not in all_pids and _proc.process_create_time(pid) == stamp
+    }
+    if survivors:
+        _logger.warning(
+            "orphan runner descendants %s survived SIGTERM; killing", sorted(survivors)
+        )
+        _proc._signal_identities(survivors, force=True)
+
+
+def _orphan_descendants(pid: int) -> dict[int, float]:
+    """Return a runner's descendants, never this process or its ancestors."""
+    try:
+        protected = {os.getpid(), *(p.pid for p in psutil.Process().parents())}
+    except psutil.Error:
+        return {}
+    found = _proc._snapshot_identities(pid)
+    found.pop(pid, None)  # the runner itself is signalled by the caller
+    return {p: stamp for p, stamp in found.items() if p not in protected}
 
 
 def _pid_alive(pid: int) -> bool:
