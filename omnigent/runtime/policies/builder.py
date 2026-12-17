@@ -34,6 +34,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
+from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
@@ -133,6 +134,16 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
     ),
 )
 _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
+
+# The harness control bundle, appended after the approval guards when the gate applies.
+_HARNESS_CONTROLS_SPEC = FunctionPolicySpec(
+    name="__harness_controls",
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.harness_controls.harness_controls",
+        arguments=None,
+    ),
+)
 
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
@@ -539,6 +550,10 @@ def any_policies_apply(
         tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
     ):
         return True
+    # The harness control bundle is also appended to the engine (its opt-out label is
+    # read at build time); a coarse flag check keeps the flag-off fast path free.
+    if phase == Phase.TOOL_CALL and harness_controls_apply():
+        return True
     if spec.guardrails and spec.guardrails.policies:
         return True
     child_spec = _resolve_sub_agent_spec(spec, conversation)
@@ -824,6 +839,16 @@ def build_policy_engine(
     # Mandatory approval guards, appended even when no guardrails are declared.
     # Chosen from the refreshed row: the scheduled-task review follows its mode.
     required_specs = _required_approval_specs(conv, _session_harness(conv, child_spec or spec))
+    # Every engine of the tree builds the bundle itself, so children get it too; the root's
+    # opt-out label covers the whole tree.
+    _root_row = next(
+        (c for c in tree if c.id == root_conversation_id and isinstance(c, Conversation)), conv
+    )
+    if harness_controls_apply(
+        conv.labels if conv is not None else None,
+        _root_row.labels if _root_row is not None else None,
+    ):
+        required_specs = (*required_specs, _HARNESS_CONTROLS_SPEC)
     all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:
