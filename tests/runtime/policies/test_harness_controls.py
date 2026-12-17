@@ -152,3 +152,156 @@ def test_fast_path_follows_the_gate(
     assert not applies()
     monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
     assert applies()
+
+
+def _shell(command: str) -> dict[str, object]:
+    return {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push",
+        "git push origin feature",
+        "cd repo && git push -u origin HEAD",
+        "git -C /x push origin feature",
+        "sudo git push",
+        "bash -c 'git push origin x'",
+        "git push --force origin feature",  # force off main is only an ASK
+        "git checkout main && git merge feature",
+        "git switch master; git rebase feature",
+        "git rebase origin/main main",
+        "git reset --hard",
+        "git reset --hard HEAD~2",
+        "rm -rf build",
+        "rm -r -f src/old",
+        "rm --recursive /home/u/data",
+        "rm -rf /tmp/a /home/u/b",
+        "rm -rf /tmp/../etc",  # parent traversal is not a temp path
+        "kill 123",
+        "pkill -f server",
+        "sleep 1; killall node",
+        "git config --global user.name x",
+        "git config --system core.editor vim",
+        "echo 'export X=1' >> ~/.bashrc",
+        "echo x > $HOME/.zshrc",
+        "echo x |tee -a ~/.profile",
+        "sed -i 's/a/b/' ~/.gitconfig",
+        "uv tool install ruff",
+        "pip install --user requests",
+        "python3 -m pip install --user x",
+        "npm install -g typescript",
+        "npm i --global x",
+        "pnpm add -g x",
+    ],
+)
+def test_shell_rule_asks_for_approval_required_actions(command: str) -> None:
+    decision = harness_controls(_shell(command))
+    assert decision["result"] == "ASK", command
+    assert "\n" not in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --no-verify origin x",
+        "git commit --no-verify -m wip",
+        "git commit -n -m wip",
+        "git commit -anm wip",
+        "cd r && git commit -m ok --no-verify",
+        "git push --force origin main",
+        "git push -f origin master",
+        "git push origin +main",
+        "git push --force-with-lease origin HEAD:main",
+        "git push origin :main",
+        "git push -uf origin refs/heads/main",
+        "ls && git push --force origin main",
+    ],
+)
+def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "DENY", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "git commit -m 'fix: note about --no-verify'",
+        "git commit -mnote",
+        "git log --oneline | head",
+        "git merge feature",  # current branch unknown to the policy
+        "git rebase main",
+        "git merge --abort",
+        "git checkout -b feature main && git merge x",
+        "git reset --soft HEAD~1",
+        "git config --global --get user.name",
+        "git config --global --list",
+        "git config user.name x",
+        "git config --global user.name",
+        "rm file.txt",
+        "rm -rf /tmp/work /var/tmp/x",
+        "rm -rf $TMPDIR/x",
+        "kill -0 123",
+        "kill -l",
+        "echo hi >> notes.txt",
+        "echo hi >> ~/notes.txt",
+        "cat ~/.bashrc",
+        "uv tool list",
+        "uv pip install x",
+        "pip install requests",
+        "npm install",
+        "npm install --save-dev x",
+        "echo 'git push' > /dev/null",
+        "ls -la",
+    ],
+)
+def test_shell_rule_allows_everything_else(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "ALLOW", command
+
+
+def test_shell_rule_only_reads_shell_tools_and_string_commands() -> None:
+    other = {"type": "tool_call", "data": {"name": "Read", "arguments": {"command": "git push"}}}
+    assert harness_controls(other)["result"] == "ALLOW"
+    assert harness_controls(_shell(123))["result"] == "ALLOW"  # type: ignore[arg-type]
+    assert harness_controls({"type": "tool_call", "data": {"name": "Bash"}})["result"] == "ALLOW"
+
+
+def test_deny_wins_over_an_earlier_ask_in_one_command() -> None:
+    assert harness_controls(_shell("rm -rf build; git push --no-verify"))["result"] == "DENY"
+
+
+def test_a_failing_rule_allows_and_later_rules_still_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.policies.builtins import harness_controls as hc
+
+    def boom(event: dict[str, object]) -> None:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(hc, "_RULES", (boom, hc._shell_approval_rule))
+    assert harness_controls(_shell("git push"))["result"] == "ASK"
+
+
+def test_stamp_reader() -> None:
+    from omnigent.policies.builtins.harness_controls import harness_controls_stamped
+
+    assert harness_controls_stamped({"OMNIGENT_HARNESS_CONTROLS": "1"})
+    assert not harness_controls_stamped({"OMNIGENT_HARNESS_CONTROLS": "0"})
+    assert not harness_controls_stamped({})
+
+
+def test_flag_definition_stays_default_off_so_the_env_shortcut_is_exact() -> None:
+    from omnigent.server.feature_flags import FEATURE_DEFINITIONS, Feature
+
+    (definition,) = [d for d in FEATURE_DEFINITIONS if d.feature is Feature.HARNESS_CONTROLS]
+    assert not definition.default_enabled and definition.follows is None
+
+
+def test_flag_off_does_not_resolve_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server import feature_flags
+
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+
+    def fail(*_a: object, **_k: object) -> None:
+        raise AssertionError("resolved on the off path")
+
+    monkeypatch.setattr(feature_flags, "resolve_feature_flags", fail)
+    assert not harness_controls_apply({}, {})

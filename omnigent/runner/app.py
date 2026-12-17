@@ -3530,6 +3530,10 @@ def create_runner_app(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
         )
+        resource_registry.set_harness_controls(
+            session_id,
+            init_context.envelope.harness_controls if init_context.envelope is not None else None,
+        )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
         ):

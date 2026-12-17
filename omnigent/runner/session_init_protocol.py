@@ -108,6 +108,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
+    # The server's per-session harness-controls decision; older servers leave it out (off).
+    harness_controls: bool | None = None
     # The revision the server stamps on this session's turns, for the spec this init
     # loads. Left out by older servers; the runner then records none, as before.
     agent_revision: str | None = None
@@ -253,7 +255,12 @@ def build_runner_session_init_payload(
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
             mode="json",
-            exclude={"session_instructions", "session_skills", "execution_source"}
+            exclude={
+                "session_instructions",
+                "session_skills",
+                "execution_source",
+                "harness_controls",
+            }
             | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }
