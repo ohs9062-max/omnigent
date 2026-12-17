@@ -10813,9 +10813,7 @@ def _format_async_task_item(payload: _JsonObject) -> str:
     # text — the runner delivers "" rather than fabricating from stale
     # history) must read as "produced no output", not a dangling
     # "…returned: " that the parent LLM mistakes for a truncated handoff.
-    has_output = bool(output and output.strip()) and output.strip() != (
-        _SUBAGENT_NO_OUTPUT_MARKER
-    )
+    has_output = bool(output and output.strip()) and output.strip() != (_SUBAGENT_NO_OUTPUT_MARKER)
     if payload.get("type") == "sub_agent":
         agent = payload.get("agent") or payload.get("tool_name", "sub_agent")
         title = payload.get("title", "")

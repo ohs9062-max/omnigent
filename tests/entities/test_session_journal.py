@@ -186,7 +186,9 @@ def test_contents_only_for_kinds_with_a_writer() -> None:
         normalize_content("plan_status", {})
     with pytest.raises(InvalidJournalEntryError, match="names its child"):
         normalize_content("dispatch", {})
-    assert normalize_content("dispatch_result", {"child": "c", "status": "done", "retries": None}) == {
+    assert normalize_content(
+        "dispatch_result", {"child": "c", "status": "done", "retries": None}
+    ) == {
         "child": "c",
         "status": "done",
     }

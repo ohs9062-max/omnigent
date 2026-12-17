@@ -252,7 +252,10 @@ def test_original_request_block_caps_long_text_and_points_at_history(
     block = tool_dispatch._original_request_block("conv_parent")
     assert "item history[0]" in block
     assert "x" * 4000 in block and "x" * 4001 not in block
-    assert "[truncated 500 chars — read with sys_session_get_history conversation_id=conv_parent" in block
+    assert (
+        "[truncated 500 chars — read with sys_session_get_history conversation_id=conv_parent"
+        in block
+    )
 
 
 def test_original_request_block_omitted_without_user_message(

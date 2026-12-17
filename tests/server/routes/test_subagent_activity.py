@@ -328,9 +328,7 @@ async def test_delegation_and_return_are_journaled_in_the_parent(
             NewConversationItem(
                 type="message",
                 response_id="r0",
-                data=MessageData(
-                    role="user", content=[{"type": "input_text", "text": "x" * 120}]
-                ),
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "x" * 120}]),
             ),
             NewConversationItem(
                 type="message",
@@ -342,7 +340,8 @@ async def test_delegation_and_return_are_journaled_in_the_parent(
         ],
     )
     store.set_session_usage(
-        child.id, {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12, "total_cost_usd": 0.5}
+        child.id,
+        {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12, "total_cost_usd": 0.5},
     )
     monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", Mock())
     for _ in range(2):  # a retry adds no second entry

@@ -335,8 +335,10 @@ class SubagentBlockNotifier:
             current = await asyncio.to_thread(
                 self._conversation_store.get_conversation, conversation_id
             )
-            if current is None or current.archived or is_session_closed(
-                current.labels, current.title
+            if (
+                current is None
+                or current.archived
+                or is_session_closed(current.labels, current.title)
             ):
                 return
             await self._deliver_with_retry(

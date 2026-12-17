@@ -187,25 +187,31 @@ def _write_dispatch_journal(
                 if first is not None
                 else None
             )
-            kind, content = "dispatch", {
-                "child": child.id,
-                "agent": child.sub_agent_name or child.agent_id,
-                "title": _title(child),
-                "model": child.model_override or child.reported_model,
-                "reasoning_effort": child.reasoning_effort,
-                "instruction_chars": chars,
-            }
+            kind, content = (
+                "dispatch",
+                {
+                    "child": child.id,
+                    "agent": child.sub_agent_name or child.agent_id,
+                    "title": _title(child),
+                    "model": child.model_override or child.reported_model,
+                    "reasoning_effort": child.reasoning_effort,
+                    "instruction_chars": chars,
+                },
+            )
         else:
             usage = child.session_usage or {}
-            kind, content = "dispatch_result", {
-                "child": child.id,
-                "status": status,
-                "duration_s": max(0, now_epoch() - child.created_at),
-                "input_tokens": usage.get("input_tokens"),
-                "output_tokens": usage.get("output_tokens"),
-                "total_tokens": usage.get("total_tokens"),
-                "cost_usd": usage.get("total_cost_usd"),
-            }
+            kind, content = (
+                "dispatch_result",
+                {
+                    "child": child.id,
+                    "status": status,
+                    "duration_s": max(0, now_epoch() - child.created_at),
+                    "input_tokens": usage.get("input_tokens"),
+                    "output_tokens": usage.get("output_tokens"),
+                    "total_tokens": usage.get("total_tokens"),
+                    "cost_usd": usage.get("total_cost_usd"),
+                },
+            )
         journal.append(child.parent_conversation_id, kind, content, idempotency_key=key)
     except Exception:  # a journal failure must not block delegation or delivery
         _logger.warning("Could not journal %s of %s", phase, child.id, exc_info=True)
