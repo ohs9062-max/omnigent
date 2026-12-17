@@ -1509,3 +1509,52 @@ def test_the_turn_router_advertisement_is_the_switch_for_the_hook(tmp_path: Path
         encoding="utf-8",
     )
     assert _turn_router_advertised(tmp_path) is True
+
+
+_STOP = {"hook_event_name": "Stop", "stop_hook_active": False}
+
+
+def _answer(monkeypatch: pytest.MonkeyPatch, verdict: dict[str, object]) -> None:
+    """Answer the Stop gate's deadline-bound POST (it bypasses the patched httpx client)."""
+    response = httpx.Response(200, json=verdict, request=httpx.Request("POST", "http://x"))
+    monkeypatch.setattr(
+        codex_native_hook, "post_evaluate_with_retry", lambda *_a, **_k: (response, None)
+    )
+
+
+def test_stop_gate_blocks_on_server_deny_only_when_stamped(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stamped Stop surfaces the server's reason as a continuation; unstamped asks nothing."""
+    write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
+    deny = {"result": "POLICY_ACTION_DENY", "reason": "plan steps not done: Verify (pending)"}
+    _answer(monkeypatch, deny)
+    monkeypatch.delenv("OMNIGENT_HARNESS_CONTROLS", raising=False)
+    assert _run_hook(bridge_dir, _STOP, monkeypatch) == 0
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv("OMNIGENT_HARNESS_CONTROLS", "1")
+    assert _run_hook(bridge_dir, _STOP, monkeypatch) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "decision": "block",
+        "reason": "Do not stop yet: plan steps not done: Verify (pending)",
+    }
+    allow = {"result": "POLICY_ACTION_ALLOW"}
+    _answer(monkeypatch, allow)
+    assert _run_hook(bridge_dir, _STOP, monkeypatch) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_stop_gate_failure_lets_codex_stop(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
+    monkeypatch.setenv("OMNIGENT_HARNESS_CONTROLS", "1")
+    monkeypatch.setattr(
+        codex_native_hook, "post_evaluate_with_retry", lambda *_a, **_k: (None, "down")
+    )
+    assert _run_hook(bridge_dir, _STOP, monkeypatch) == 0
+    assert capsys.readouterr().out == ""

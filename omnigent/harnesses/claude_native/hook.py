@@ -222,8 +222,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-_STOP_GATE_STATE_FILE = "stop_gate_blocks.json"
-_STOP_GATE_MAX_BLOCKS = 2
 _STOP_GATE_DEADLINE_S = 8.0
 
 
@@ -231,39 +229,23 @@ def stop_gate_output(bridge_dir: Path, payload: dict[str, object]) -> dict[str, 
     """
     Ask the server whether this Stop must be blocked (harness control P0-4/5/6).
 
-    The server answers DENY with reasons only when ``harness_controls`` applies. A
-    block is ``{"decision": "block", "reason": ...}``, the shape Claude Code reads
-    from a Stop hook. The same reasons block at most twice, then the stop passes and
-    is logged as unresolved. Any failure passes the stop.
+    The server owns the block count (at most two per reason) and records unresolved
+    outcomes; it answers DENY with reasons only while it still wants a block. A block is
+    ``{"decision": "block", "reason": ...}``, the shape Claude Code reads from a Stop
+    hook. Any failure passes the stop.
 
     :param bridge_dir: Native Claude bridge directory.
     :param payload: The Stop hook payload.
     :returns: The block output, or ``None`` to let Claude stop.
     """
-    state_file = bridge_dir / _STOP_GATE_STATE_FILE
     try:
-        # Flag off in this process: no server round trip, so the off path adds no load.
-        from omnigent.policies.builtins.harness_controls import harness_controls_apply
+        # Not stamped by the server: no round trip, so the off path adds no load.
+        from omnigent.policies.builtins.harness_controls import harness_controls_stamped
 
-        if payload.get("is_interrupt") is True or not harness_controls_apply():
+        if payload.get("is_interrupt") is True or not harness_controls_stamped():
             return None
         reason = _stop_gate_reason(bridge_dir)
-        if not reason:
-            state_file.unlink(missing_ok=True)
-            return None
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            state = {}
-        count = state.get("count", 0) if state.get("reason") == reason else 0
-        if count >= _STOP_GATE_MAX_BLOCKS:
-            state_file.unlink(missing_ok=True)
-            print(
-                f"omnigent stop gate: unresolved after {count} blocks: {reason}", file=sys.stderr
-            )
-            return None
-        state_file.write_text(json.dumps({"reason": reason, "count": count + 1}), encoding="utf-8")
-        return {"decision": "block", "reason": f"Do not stop yet: {reason}"}
+        return {"decision": "block", "reason": f"Do not stop yet: {reason}"} if reason else None
     except Exception as exc:  # noqa: BLE001 - the gate must never break a stop.
         print(f"omnigent stop gate: not blocking, evaluation failed: {exc}", file=sys.stderr)
         return None

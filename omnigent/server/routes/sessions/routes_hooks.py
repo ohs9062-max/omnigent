@@ -34,6 +34,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
+from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.policies.types import EvaluationContext
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
@@ -1105,7 +1106,12 @@ def register_hooks_routes(
 
     async def _evaluate_stop_gate(session_id: str, known: Conversation | None) -> Response:
         """Answer a native Stop hook: DENY with the reasons, else ALLOW."""
-        conv = known or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        # Flag off: answer ALLOW before any conversation lookup.
+        conv = (
+            known or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if harness_controls_apply()
+            else None
+        )
         reasons = (
             await asyncio.to_thread(evaluate_stop_gate, conversation_store, conv) if conv else []
         )
