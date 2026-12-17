@@ -1083,6 +1083,62 @@ async def test_layer2_failure_still_enforces_the_token_budget(
 
 
 @pytest.mark.asyncio
+async def test_layer2_failure_keeps_original_request_and_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layer 3 after a summarizer failure keeps the first user request and system item (P0-8)."""
+
+    async def _raise(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RetryableLLMError("LLM unavailable", code="503")
+
+    monkeypatch.setattr("omnigent.runtime.compaction.summarize_history", _raise)
+    history = [item for n in range(6) for item in (_user_msg(f"u{n}"), _assistant_msg(f"a{n}"))]
+    messages = [{"role": "system", "content": "be careful"}, _user_msg_dict("ORIGINAL GOAL")]
+    messages += [
+        m for _ in range(6) for m in (_user_msg_dict("word " * 400), _assistant_msg_dict())
+    ]
+
+    result = await compact(
+        messages,
+        history,
+        config=CompactionConfig(trigger_threshold=0.8, recent_window=1),
+        context_window=2000,
+        system_token_budget=0,
+        model="openai/gpt-4o",
+        task_id="task_keep",
+        llm_client=_RaisesIfCalled(),
+    )
+
+    assert count_tokens(result.messages, "openai/gpt-4o") <= 1600
+    assert result.messages[0] == {"role": "system", "content": "be careful"}
+    assert result.messages[1] == _user_msg_dict("ORIGINAL GOAL")
+
+
+def test_truncate_oldest_keeps_latest_plan_and_drops_older_items_first() -> None:
+    """The latest plan call+output survive; older unpinned items go first (P0-8)."""
+    plan_call = {"type": "function_call", "call_id": "p", "name": "update_plan", "arguments": "{}"}
+    plan_out = {"type": "function_call_output", "call_id": "p", "output": "PLAN"}
+    messages = [
+        _user_msg_dict("goal"),
+        _assistant_msg_dict("old " * 600),
+        plan_call,
+        plan_out,
+        _assistant_msg_dict("new " * 20),
+    ]
+    result = _truncate_oldest(messages, budget=400, model="openai/gpt-4o")
+    assert result == [messages[0], plan_call, plan_out, messages[4]]
+
+
+def test_truncate_oldest_truncates_oversized_original_request_instead_of_dropping() -> None:
+    """When even the pinned request cannot fit, its text is cut with a marker, not removed."""
+    messages = [_user_msg_dict("goal " * 2000), _assistant_msg_dict("later")]
+    result = _truncate_oldest(messages, budget=300, model="openai/gpt-4o")
+    text = result[0]["content"][0]["text"]
+    assert text.startswith("goal ") and "original request truncated" in text
+    assert count_tokens(result, "openai/gpt-4o") <= 300
+
+
+@pytest.mark.asyncio
 async def test_summarize_history_returns_text_and_token_count() -> None:
     """summarize_history calls the LLM and returns text + token_count > 0."""
     summary_text = "Summary of earlier conversation context."
@@ -2041,3 +2097,17 @@ def test_route_bare_model_preserves_databricks_and_prefixed_ids() -> None:
         assert _route_bare_model_for_compaction(LLMConfig(model=prefixed)).model == prefixed
     # Bare gpt-* is correctly OpenAI already — unchanged.
     assert _route_bare_model_for_compaction(LLMConfig(model="gpt-4o")).model == "gpt-4o"
+
+
+@pytest.mark.parametrize("budget", [0, 1, 20, 100])
+def test_truncate_oldest_respects_tiny_budget(budget: int) -> None:
+    messages = [
+        {"role": "system", "content": "instructions " * 500},
+        _user_msg_dict("goal " * 500),
+    ]
+    if budget == 0:
+        with pytest.raises(ValueError, match="empty message list"):
+            _truncate_oldest(messages, budget=budget, model="openai/gpt-4o")
+    else:
+        result = _truncate_oldest(messages, budget=budget, model="openai/gpt-4o")
+        assert count_tokens(result, "openai/gpt-4o") <= budget
