@@ -597,7 +597,10 @@ class _ZygoteServer:
         try:
             chunk = conn.recv(65536)
         except OSError:
-            chunk = b""
+            if role == "runner":
+                self._drop_runner(conn, terminate_descendants=False)
+                return True
+            return False
         if not chunk:
             if role == "daemon":
                 return False  # daemon gone -> exit; children reparent + self-die
@@ -802,7 +805,7 @@ class _ZygoteServer:
         finally:
             os._exit(exit_code)
 
-    def _drop_runner(self, conn: socket.socket) -> None:
+    def _drop_runner(self, conn: socket.socket, *, terminate_descendants: bool = True) -> None:
         """Forget a runner whose control socket closed (the runner exited).
 
         Its harness children are SIGTERM'd here. They also self-terminate via
@@ -830,7 +833,8 @@ class _ZygoteServer:
             self._exit_codes.pop(harness_pid, None)
             if harness_pid in self._live:
                 self._orphaned.add(harness_pid)
-                self._terminate_descendants(harness_pid)
+                if terminate_descendants:
+                    self._terminate_descendants(harness_pid)
                 # Signal the pid, never the group: everything the zygote forks
                 # shares the zygote's group, so a killpg would take it down too.
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -841,8 +845,7 @@ class _ZygoteServer:
     def _terminate_descendants(self, harness_pid: int) -> None:
         """SIGTERM a dropped runner's harness descendants when the session is stamped.
 
-        Reached only after the runner's control socket hit EOF; the runner never
-        reconnects it (the client has no reconnect path), so this is a real exit.
+        Socket read errors skip this cleanup because the runner may still be alive.
 
         :param harness_pid: Live harness pid whose process subtree should end.
         """

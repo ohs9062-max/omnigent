@@ -317,13 +317,15 @@ class StandaloneShellRequest:
                 if process is not None:
                     try:
                         if completed:
+                            if groups is not None:
+                                self.survivors = surviving_identities(process, groups)
                             try:
                                 process.wait(timeout=_DRAIN_TIMEOUT_S)
                             except BaseException:
                                 _stop_launcher(process)
                                 raise
                             if groups is not None:
-                                self.survivors = surviving_identities(process, groups)
+                                self.survivors.update(surviving_identities(process, groups))
                         else:
                             try:
                                 if not policy.active:

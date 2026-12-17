@@ -377,6 +377,7 @@ def surviving_identities(process: _ProcessLike, groups: Sequence[int] = ()) -> d
         observed = dict(_owned_process_identities.get(process, {}))
     except TypeError:
         observed = {}
+    observed.update(_snapshot_identities(process.pid))
     if groups:
         for proc in psutil.process_iter():
             with suppress(psutil.Error, OSError):
