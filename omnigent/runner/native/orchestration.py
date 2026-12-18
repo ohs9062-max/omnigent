@@ -1463,6 +1463,17 @@ def _workspace_instruction_tokens(workspace: str | os.PathLike[str] | None, cli:
     return total // 3
 
 
+def _is_managed_worker(session_init: RunnerSessionInitEnvelope | None) -> bool:
+    """Whether this launch is a child session with worker token controls on."""
+    from omnigent.policies.builtins.worker_routing import worker_token_controls_apply
+
+    return bool(
+        session_init is not None
+        and session_init.snapshot.parent_session_id
+        and worker_token_controls_apply()
+    )
+
+
 def _worker_auto_compact_window(
     window: int | None,
     session_init: RunnerSessionInitEnvelope | None,
@@ -1471,14 +1482,15 @@ def _worker_auto_compact_window(
     cli: str,
     workspace: str | os.PathLike[str] | None,
 ) -> int | None:
-    """*window*, or this worker's own compaction point under harness controls.
+    """*window*, or this worker's own compaction point under worker token controls.
 
     The point is the session's estimated starting context plus :data:`WORKER_COMPACT_ROOM`.
-    An explicit window or "off" wins; roots and unstamped sessions are unchanged.
+    An explicit window or "off" wins; roots, and every session with the feature off, are
+    unchanged.
     """
-    if window is not None or disabled or session_init is None:
+    if window is not None or disabled:
         return window
-    if not (session_init.harness_controls and session_init.snapshot.parent_session_id):
+    if not _is_managed_worker(session_init):
         return None
     base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
     point = base + WORKER_COMPACT_ROOM
@@ -1496,13 +1508,12 @@ _CLAUDE_WORKER_LEAN_ENV = {
 
 
 def _claude_worker_lean_env(session_init: RunnerSessionInitEnvelope | None) -> dict[str, str]:
-    """Env that trims a harness-controlled Claude worker's starting context.
+    """Env that trims a managed Claude worker's starting context.
 
-    Roots and unstamped sessions get nothing; a value set in the runner's environment wins.
+    Roots get nothing, as does every session with worker token controls off; a value set in
+    the runner's environment wins.
     """
-    if session_init is None or not (
-        session_init.harness_controls and session_init.snapshot.parent_session_id
-    ):
+    if not _is_managed_worker(session_init):
         return {}
     return {k: v for k, v in _CLAUDE_WORKER_LEAN_ENV.items() if k not in os.environ}
 

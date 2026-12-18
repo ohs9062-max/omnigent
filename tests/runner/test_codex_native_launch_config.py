@@ -814,20 +814,26 @@ def _worker_envelope(stamped: bool | None, parent: str | None):
 
 
 @pytest.mark.parametrize(
-    ("window", "disabled", "stamped", "parent", "expected"),
+    ("window", "disabled", "features", "parent", "expected"),
     [
-        (None, False, True, "conv_root", 77_500),  # stamped worker: its base + the room
-        (None, False, True, None, None),  # a root keeps the CLI default
-        (None, False, False, "conv_root", None),  # controls off: unchanged
-        (None, False, None, "conv_root", None),  # older server: unchanged
-        (250_000, False, True, "conv_root", 250_000),  # an explicit window wins
-        (None, True, True, "conv_root", None),  # an explicit "off" wins
+        (None, False, None, "conv_root", 77_500),  # default on: its base + the room
+        (None, False, "harness_controls", "conv_root", 77_500),  # other flags leave it on
+        (None, False, None, None, None),  # a root keeps the CLI default
+        (None, False, "-worker_token_controls", "conv_root", None),  # kill switch
+        (250_000, False, None, "conv_root", 250_000),  # an explicit window wins
+        (None, True, None, "conv_root", None),  # an explicit "off" wins
     ],
 )
-def test_worker_auto_compact_window(tmp_path, window, disabled, stamped, parent, expected) -> None:
+def test_worker_auto_compact_window(
+    monkeypatch, tmp_path, window, disabled, features, parent, expected
+) -> None:
     from omnigent.runner.native.orchestration import _worker_auto_compact_window
 
-    envelope = _worker_envelope(stamped, parent)
+    if features is None:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    envelope = _worker_envelope(None, parent)
     got = _worker_auto_compact_window(
         window, envelope, disabled=disabled, cli="codex", workspace=tmp_path
     )
@@ -838,7 +844,8 @@ def test_worker_auto_compact_window(tmp_path, window, disabled, stamped, parent,
     )
 
 
-def test_worker_window_grows_with_the_sessions_own_instructions(tmp_path) -> None:
+def test_worker_window_grows_with_the_sessions_own_instructions(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     from omnigent.runner.native.orchestration import (
         _WORKER_BASE_CONTEXT,
         WORKER_COMPACT_ROOM,
@@ -867,15 +874,15 @@ def test_worker_window_grows_with_the_sessions_own_instructions(tmp_path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("stamped", "parent", "trimmed"),
+    ("features", "parent", "trimmed"),
     [
-        (True, "conv_root", True),  # stamped worker: lean
-        (True, None, False),  # a root keeps artifacts, memory and skills
-        (False, "conv_root", False),  # controls off: unchanged
-        (None, "conv_root", False),  # older server: unchanged
+        (None, "conv_root", True),  # default on: lean worker
+        ("harness_controls", "conv_root", True),
+        (None, None, False),  # a root keeps artifacts, memory and skills
+        ("-worker_token_controls", "conv_root", False),  # kill switch
     ],
 )
-def test_claude_worker_lean_env(monkeypatch, stamped, parent, trimmed) -> None:
+def test_claude_worker_lean_env(monkeypatch, features, parent, trimmed) -> None:
     from omnigent.runner.native.orchestration import (
         _CLAUDE_WORKER_LEAN_ENV,
         _claude_worker_lean_env,
@@ -883,7 +890,11 @@ def test_claude_worker_lean_env(monkeypatch, stamped, parent, trimmed) -> None:
 
     for name in _CLAUDE_WORKER_LEAN_ENV:
         monkeypatch.delenv(name, raising=False)
-    got = _claude_worker_lean_env(_worker_envelope(stamped, parent))
+    if features is None:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    got = _claude_worker_lean_env(_worker_envelope(None, parent))
     assert got == (_CLAUDE_WORKER_LEAN_ENV if trimmed else {})
     assert _claude_worker_lean_env(None) == {}
 
@@ -891,6 +902,7 @@ def test_claude_worker_lean_env(monkeypatch, stamped, parent, trimmed) -> None:
 def test_claude_worker_lean_env_keeps_a_runner_setting(monkeypatch) -> None:
     from omnigent.runner.native.orchestration import _claude_worker_lean_env
 
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_ARTIFACT", "0")
     got = _claude_worker_lean_env(_worker_envelope(True, "conv_root"))
     assert "CLAUDE_CODE_DISABLE_ARTIFACT" not in got

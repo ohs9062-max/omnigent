@@ -102,6 +102,7 @@ class Feature(StrEnum):
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     HARNESS_CONTROLS = "harness_controls"
+    WORKER_TOKEN_CONTROLS = "worker_token_controls"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
@@ -740,6 +741,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKER_TOKEN_CONTROLS,
+        description=(
+            "Compact and slim the starting context of managed worker sessions, and ask before "
+            "a shell launches an agent CLI that bypasses them"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.INBOX_SUBAGENT_READ_ONLY,

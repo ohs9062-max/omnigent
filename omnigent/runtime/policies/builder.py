@@ -34,8 +34,10 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
+from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.worker_routing import worker_token_controls_apply
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -141,6 +143,16 @@ _HARNESS_CONTROLS_SPEC = FunctionPolicySpec(
     on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.harness_controls.harness_controls",
+        arguments=None,
+    ),
+)
+
+# Asks before a shell starts an agent CLI itself, when worker token controls are on.
+_WORKER_ROUTING_SPEC = FunctionPolicySpec(
+    name="__worker_routing",
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.worker_routing.ask_on_headless_agent_cli",
         arguments=None,
     ),
 )
@@ -554,6 +566,9 @@ def any_policies_apply(
     # read at build time); a coarse flag check keeps the flag-off fast path free.
     if phase == Phase.TOOL_CALL and harness_controls_apply():
         return True
+    # The worker routing rule reads shell calls only; other tools keep the fast path.
+    if phase == Phase.TOOL_CALL and tool_name in SHELL_TOOLS and worker_token_controls_apply():
+        return True
     if spec.guardrails and spec.guardrails.policies:
         return True
     child_spec = _resolve_sub_agent_spec(spec, conversation)
@@ -849,6 +864,8 @@ def build_policy_engine(
         _root_row.labels if _root_row is not None else None,
     ):
         required_specs = (*required_specs, _HARNESS_CONTROLS_SPEC)
+    if worker_token_controls_apply():
+        required_specs = (*required_specs, _WORKER_ROUTING_SPEC)
     all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:
