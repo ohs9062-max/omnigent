@@ -1433,7 +1433,8 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
 # compacting once per 25-50 calls instead of every 4-16.
 WORKER_COMPACT_ROOM = 60_000
 # A worker's first-call context with no project instructions, measured per CLI on this host.
-_WORKER_BASE_CONTEXT = {"codex": 17_500, "claude": 60_000}
+# Claude's is with the lean worker env below (a full launch measured ~25k more).
+_WORKER_BASE_CONTEXT = {"codex": 17_500, "claude": 29_000}
 # Instruction files each CLI loads from the workspace up to the repository root.
 _WORKER_INSTRUCTION_FILES = {
     "codex": ("AGENTS.md", "AGENTS.override.md"),
@@ -1482,6 +1483,28 @@ def _worker_auto_compact_window(
     base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
     point = base + WORKER_COMPACT_ROOM
     return max(point, _CLAUDE_MIN_COMPACT_WINDOW) if cli == "claude" else point
+
+
+# Claude Code features a worker never uses but pays for in every call's context: the
+# artifact MCP server (~7k tool schemas and instructions), auto memory (the parent keeps
+# notes), and the bundled skill listing (~3k).
+_CLAUDE_WORKER_LEAN_ENV = {
+    "CLAUDE_CODE_DISABLE_ARTIFACT": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
+}
+
+
+def _claude_worker_lean_env(session_init: RunnerSessionInitEnvelope | None) -> dict[str, str]:
+    """Env that trims a harness-controlled Claude worker's starting context.
+
+    Roots and unstamped sessions get nothing; a value set in the runner's environment wins.
+    """
+    if session_init is None or not (
+        session_init.harness_controls and session_init.snapshot.parent_session_id
+    ):
+        return {}
+    return {k: v for k, v in _CLAUDE_WORKER_LEAN_ENV.items() if k not in os.environ}
 
 
 async def _kiro_native_launch_config(
@@ -11035,6 +11058,7 @@ async def _auto_create_claude_terminal(
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
+            **_claude_worker_lean_env(session_init),
         },
         scrollback=50000,
         # Keep the private tmux server alive if the `claude` CLI exits (e.g. a

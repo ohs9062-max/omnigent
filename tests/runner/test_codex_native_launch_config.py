@@ -840,6 +840,7 @@ def test_worker_auto_compact_window(tmp_path, window, disabled, stamped, parent,
 
 def test_worker_window_grows_with_the_sessions_own_instructions(tmp_path) -> None:
     from omnigent.runner.native.orchestration import (
+        _WORKER_BASE_CONTEXT,
         WORKER_COMPACT_ROOM,
         _worker_auto_compact_window,
     )
@@ -857,9 +858,40 @@ def test_worker_window_grows_with_the_sessions_own_instructions(tmp_path) -> Non
         None, envelope, disabled=False, cli="claude", workspace=sub
     )
     assert codex == 17_500 + 10_000 + WORKER_COMPACT_ROOM
-    assert claude == 60_000 + 30_000 + WORKER_COMPACT_ROOM
+    assert claude == _WORKER_BASE_CONTEXT["claude"] + 30_000 + WORKER_COMPACT_ROOM
     # Claude Code ignores windows under 100k, so a small Claude worker still gets 100k+.
     bare = _worker_auto_compact_window(
         None, envelope, disabled=False, cli="claude", workspace=tmp_path / "none"
     )
-    assert bare == max(60_000 + WORKER_COMPACT_ROOM, 100_000)
+    assert bare == max(_WORKER_BASE_CONTEXT["claude"] + WORKER_COMPACT_ROOM, 100_000)
+
+
+@pytest.mark.parametrize(
+    ("stamped", "parent", "trimmed"),
+    [
+        (True, "conv_root", True),  # stamped worker: lean
+        (True, None, False),  # a root keeps artifacts, memory and skills
+        (False, "conv_root", False),  # controls off: unchanged
+        (None, "conv_root", False),  # older server: unchanged
+    ],
+)
+def test_claude_worker_lean_env(monkeypatch, stamped, parent, trimmed) -> None:
+    from omnigent.runner.native.orchestration import (
+        _CLAUDE_WORKER_LEAN_ENV,
+        _claude_worker_lean_env,
+    )
+
+    for name in _CLAUDE_WORKER_LEAN_ENV:
+        monkeypatch.delenv(name, raising=False)
+    got = _claude_worker_lean_env(_worker_envelope(stamped, parent))
+    assert got == (_CLAUDE_WORKER_LEAN_ENV if trimmed else {})
+    assert _claude_worker_lean_env(None) == {}
+
+
+def test_claude_worker_lean_env_keeps_a_runner_setting(monkeypatch) -> None:
+    from omnigent.runner.native.orchestration import _claude_worker_lean_env
+
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_ARTIFACT", "0")
+    got = _claude_worker_lean_env(_worker_envelope(True, "conv_root"))
+    assert "CLAUDE_CODE_DISABLE_ARTIFACT" not in got
+    assert got["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
