@@ -1311,6 +1311,6 @@ async def test_resolution_notice_skipped_for_closed_child(
     await _wait_for_calls(dispatch, expected=1)
     conv_store.update_conversation(child.id, archived=True)
     notifier.observe(child.id, _resolved_event("elicit_closed", action="decline"))
-    await asyncio.sleep(0.3)  # let the resolve handler's thread-hop finish
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- proves no 2nd wake
 
     assert len(dispatch.calls) == 1

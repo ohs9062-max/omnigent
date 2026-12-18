@@ -285,7 +285,11 @@ def _main_stop_gate(bridge_dir: Path) -> int:
             if not isinstance(server_url, str) or not server_url:
                 return 0
             raw_headers = config.get("ap_auth_headers") if config else None
-            headers = {str(k): str(v) for k, v in raw_headers.items()} if raw_headers else {}
+            headers = (
+                {str(k): str(v) for k, v in raw_headers.items()}
+                if isinstance(raw_headers, dict)
+                else {}
+            )
             session_component = urllib.parse.quote(state.session_id, safe="")
             url = f"{server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
             reauth = policy_hook_reauth(server_url, headers)

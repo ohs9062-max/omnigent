@@ -354,7 +354,9 @@ def creator_session_launch_options(
     harness = canonicalize_harness(harness) or harness
     creator_harness = canonicalize_harness(creator_harness) or creator_harness
     if (
-        harness not in _INHERITED_MODE_HARNESSES
+        harness is None
+        or creator_harness is None
+        or harness not in _INHERITED_MODE_HARNESSES
         or creator_harness not in _INHERITED_MODE_HARNESSES
     ):
         return None

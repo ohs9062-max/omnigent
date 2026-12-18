@@ -761,6 +761,11 @@ class SessionResourceRegistry:
             else:
                 self._harness_controls.discard(session_id)
 
+    def harness_controls_apply(self, session_id: str) -> bool:
+        """Whether the server stamped harness controls onto *session_id*."""
+        with self._lock:
+            return session_id in self._harness_controls
+
     def client_surface_env(self, session_id: str) -> dict[str, str]:
         """Build launch metadata without inheriting another session's client identity."""
         env = {

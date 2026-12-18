@@ -134,7 +134,8 @@ def test_cap_then_unresolved_label_then_clean_pass_removes_it(conversation_store
     assert _labels(conversation_store, conv.id)[STOP_GATE_LABEL].endswith(":2")
     assert evaluate_stop_gate(conversation_store, conv) == []  # third stop passes
     labels = _labels(conversation_store, conv.id)
-    assert STOP_GATE_LABEL not in labels
+    assert labels[STOP_GATE_LABEL].endswith(":2")
+    assert evaluate_stop_gate(conversation_store, conv) == []
     assert labels[COMPLETION_LABEL].startswith("unresolved: plan steps not done")
     _status(conversation_store, conv.id, "build", "done")
     _status(conversation_store, conv.id, "verify", "done")

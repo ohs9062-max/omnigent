@@ -39,7 +39,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
@@ -3488,7 +3488,7 @@ async def _execute_subagent_tool(
 
 
 async def _send_with_original_request(
-    child_id: str, message: str, *, conversation_id: str, **kwargs: object
+    child_id: str, message: str, *, conversation_id: str, **kwargs: Any
 ) -> str:
     forwarded = _with_original_request(message, conversation_id, child_id)
     result = await _send_to_existing_session(
@@ -3880,12 +3880,18 @@ async def _tree_capped_cost_budget(
     if remaining <= 0:
         raise ValueError("parent cost budget exhausted")
     out: _JsonObject = dict(cost_budget or {})
-    cap = min(remaining, float(out.get("max_cost_usd") or remaining))
+    own_cap = out.get("max_cost_usd")
+    cap = (
+        min(remaining, float(own_cap))
+        if isinstance(own_cap, int | float) and own_cap
+        else remaining
+    )
     out["max_cost_usd"] = cap
-    if "ask_thresholds_usd" in out:
-        out["ask_thresholds_usd"] = [t for t in out["ask_thresholds_usd"] if 0 < t < cap]
-        if not out["ask_thresholds_usd"]:
-            del out["ask_thresholds_usd"]
+    thresholds = out.pop("ask_thresholds_usd", None)
+    if isinstance(thresholds, list):
+        kept = [t for t in thresholds if isinstance(t, int | float) and 0 < t < cap]
+        if kept:
+            out["ask_thresholds_usd"] = kept
     return out
 
 
@@ -10154,7 +10160,13 @@ async def _execute_os_env_tool(
                 )
         else:
             return f"Error: {tool_name} not implemented"
-        if resource_registry is not None and conversation_id is not None:
+        # Only stamped sessions track shell survivors; other calls and sessions add no work.
+        if (
+            tool_name == SysOsShellTool.name()
+            and resource_registry is not None
+            and conversation_id is not None
+            and resource_registry.harness_controls_apply(conversation_id)
+        ):
             resource_registry.note_background(conversation_id, os_env.take_background())
         # Isolated requests publish an exit status only after their owned lifetimes retire.
         command_exited = (

@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -75,3 +76,39 @@ def test_keep_background_label_exempts_the_session(tmp_path, monkeypatch) -> Non
     finally:
         env.close()
         _kill(pid)
+
+
+@pytest.mark.parametrize(
+    ("stamped", "tool_name", "expected"),
+    [
+        (True, "sys_os_shell", True),
+        (False, "sys_os_shell", False),
+        (True, "sys_os_read", False),
+        (False, "sys_os_read", False),
+    ],
+)
+def test_dispatch_tracks_only_stamped_shell(monkeypatch, stamped, tool_name, expected) -> None:
+    from omnigent.runner.tool_dispatch import _execute_os_env_tool
+
+    environment = Mock()
+    environment.shell = AsyncMock(return_value={"exit_code": 0})
+    environment.read = AsyncMock(return_value={"content": "file"})
+    environment.take_background.return_value = {123: 1.0}
+    monkeypatch.setattr(
+        "omnigent.inner.os_env.create_os_environment", Mock(return_value=environment)
+    )
+    registry = SessionResourceRegistry()
+    registry.set_harness_controls("s1", stamped)
+    registry.lease_tool_environment = AsyncMock(return_value=None)
+    registry.note_background = Mock()
+    args = {"command": "true"} if tool_name == "sys_os_shell" else {"path": "file"}
+    result = asyncio.run(
+        _execute_os_env_tool(tool_name, args, conversation_id="s1", resource_registry=registry)
+    )
+    assert "error" not in result
+    if expected:
+        environment.take_background.assert_called_once_with()
+        registry.note_background.assert_called_once_with("s1", {123: 1.0})
+    else:
+        environment.take_background.assert_not_called()
+        registry.note_background.assert_not_called()

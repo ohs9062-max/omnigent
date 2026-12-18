@@ -126,7 +126,6 @@ def _apply_block_cap(
             store,
             conversation_id,
             set_={COMPLETION_LABEL: f"unresolved: {text}"[:200]},
-            delete=(STOP_GATE_LABEL,),
         )
         return []
     _record(store, conversation_id, set_={STOP_GATE_LABEL: f"{digest}:{blocks + 1}"})
