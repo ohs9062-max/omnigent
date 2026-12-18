@@ -86,3 +86,33 @@ O 설치본에서 코드로 확인된 공백은 `design/requirements.md` 6장 HK
 - **신규 구현 필요:** 코디네이터(루트) 압축 창과 압축 후 상태 재주입.
 - **불필요·중복:** TH PATH shim·전역 Hook·watcher 프로세스, 반복 읽기 일률 거부, TH-D24 Jev 라우터, `worker_token_controls` 별도 관문(`harness_controls`와 중복).
 - **추가 확인 필요:** HK-19 원인 경로, Claude Code의 압축 창 상한·`SessionStart(compact)` 재주입 동작, 개발 DB dispatch 불일치, 코디네이터 상한값(재연 필요).
+
+### 5.5 코디네이터 문맥·지시·문서 재조사 (2026-12-18 오후, 운영 `96c93ae020`)
+5.1~5.4의 "추가 확인 필요" 항목을 코드와 DB로 다시 확인했다. 원자료는 `~/다운로드/생성물/코디네이터문맥_20261218/`(`root_replay.py`, `root_replay.txt`)에 있다.
+
+- **운영 적용:** 운영 서버·러너 환경은 `OMNIGENT_FEATURES=harness_controls`다. 이 조사 세션도 관리 루트(`OMNIGENT_HARNESS_CONTROLS` 있음)였지만 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`가 없었다. 따라서 HK-18은 관리 세션에서도 재현된다. 운영 저널에는 여전히 dispatch(16)·dispatch_result(17)만 있고 plan·status는 0건이다.
+- **HK-19 원인(코드 확정, 재현 시험 전):** `_original_request_block`(`runner/tool_dispatch.py:3930`)은 러너 메모리 `_session_histories_ref`에서 원문을 찾는다. 네이티브 TUI에 직접 친 입력은 Hook으로 서버 DB에만 기록되고 러너 메모리에는 들어가지 않는다(`runner/app.py`에 UserPromptSubmit 처리 없음). 게다가 네이티브 세션은 웹으로 받은 최신 입력 1건만 메모리에 둔다(`app.py:9091`). 그 결과 원문을 찾지 못해 빈 문자열을 반환한다(debug 로그만 남음). 부착 지점 4곳(`:2905` `:3418` `:4105` `:4343`)은 모두 이 함수를 지나므로 경로 우회 문제가 아니다. 운영 부모 4개 세션의 DB에는 사용자 항목이 17~34건씩 있었고, 자식 18개(개발 5개)의 첫 메시지에는 블록이 0건이었다.
+- **워커 통제 관문 불일치(HK-23):** HD-16·17의 워커 압축과 기능 끄기는 `harness_controls`가 아니라 `worker_token_controls`(`policies/builtins/worker_routing.py:45`, 기본 켜짐)로 판정된다(`runner/native/orchestration.py:1466`). 세션 label `omnigent.harness_controls=off`로는 끌 수 없다. 두 플래그가 모두 기본 켜짐이라 현재 동작 차이는 없다.
+- **압축 후 재주입 경로:** Claude 네이티브는 `SessionStart`에 matcher 없이 `startup-context` Hook을 등록한다(`harnesses/claude_native/bridge.py:2843`). 따라서 `source=compact`에서도 bridge의 시작 문맥 파일이 다시 주입된다(`hook.py:1510`). 상태 블록은 새 Hook 없이 이 파일 옆에 두면 된다. 압축 후 실제 주입은 아직 관측하지 않았다. Codex의 압축 후 Hook은 미확인이다.
+- **루트 창 재연:** 최근 6일 루트 Claude transcript 23개(3,857회 호출, 기록 입력 8.19억, 최대 문맥 67만)를 대상으로 했다. 재연 모형은 실제 문맥 증감을 따르며 압축 시 요약·상태 8k와 재열람 R을 더한다.
+
+| 루트 여유 | 입력(기록 대비, R=20k/40k) | 압축 1회당 호출 |
+|---|---|---|
+| 60k | 45% / 52% | 21 / 9 |
+| 80k | 49% / 53% | 34 / 24 |
+| **100k** | **52% / 56%** | **51 / 39** |
+| 150k | 61% / 64% | 104 / 84 |
+| 300k | 83% / 83% | 429 / 429 |
+
+  이 수치는 모형 추정이며 실측 A/B가 아니다. 압축이 결과 품질에 주는 영향은 측정하지 않았다.
+
+| 항목 | 정책 정의 | 구현 범위 | 실제 발동 | 미충족 |
+|---|---|---|---|---|
+| 캐시 반복 읽기·문맥 증가 | AGENTS 4장-7, HD-11 | 워커 창만 있음(HD-16) | 워커만 해당. 루트는 압축 0회 | 루트 상한(HK-18) |
+| Compact·Rollover | HD-11 | 네이티브 압축 전달, PreCompact 관측 | 워커 창(개발본 확인) | 루트 창, 압축 실패 시 Rollover(I18·I20) |
+| 원문 보존·전달 | A01~A09, AGENTS 2장 | 블록 코드 있음 | 0건(HK-19) | 원천을 DB로 바꿔야 함, 의역 대조(A04) |
+| AGENTS.md·하위 문서 열람 | AGENTS 7장 문서 지도 | 자동 로드(AGENTS.md만) | 하위 문서는 Bash 열람, 기록 없음 | 열람 장부(D04, HK-20) |
+| 장기 작업 전 필수 문서 | AGENTS 4장 | 없음 | 없음 | P0-4 관문 |
+| 선택 열람·변경 감지·재열람 방지 | HD-09 | 없음 | 없음 | 장부 + 같은 버전 안내(I10, D06·D07) |
+| 압축·재개 후 원문·목표·결정·상태 보존 | P0-8, D09·I21 | 시작 문맥 재주입 경로만 있음 | 상태 블록 없음, 저널 plan 0건 | DB 상태 블록, 저널 사용 유도 |
+| 자율 판단·강제 경계 | HD-15(OD-2) | Stop 관문 3조건 | 운영 라벨 0건(plan 미사용) | plan 사용이 발동 조건이라 실효 낮음 |
