@@ -492,6 +492,7 @@ from omnigent.server.startup_inputs import (
     session_inputs,
     wake_startup_worker,
 )
+from omnigent.server.stop_gate import refuse_duplicate_running_child
 from omnigent.server.subagent_activity import (
     claude_subagent_completion_markers,
     record_claude_subagent_return,
@@ -14871,6 +14872,14 @@ async def _create_session_from_existing_agent(
     )
     if _parent_for_routing is not None:
         inherited_runner_id = parent_runner_id
+        # P0-10: no second identical child while the same one is still running.
+        await asyncio.to_thread(
+            refuse_duplicate_running_child,
+            conversation_store,
+            _parent_for_routing,
+            body.sub_agent_name or agent.id,
+            body.title,
+        )
 
     registry_labels: dict[str, str] = {}
     if body.mcp_registry_services:

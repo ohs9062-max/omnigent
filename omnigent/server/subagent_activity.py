@@ -302,9 +302,11 @@ async def record_subagent_activity(
                 type="response.output_item.done", item=persisted.to_api_dict()
             )
             session_stream.publish(parent_id, event.model_dump())
-            await asyncio.to_thread(
-                _write_dispatch_journal, store, child, phase, status, f"subagent:{stable_id}"
-            )
+        # Retried every call: the idempotency key dedups, and a retry after a
+        # failed journal write (item already persisted) must still land it.
+        await asyncio.to_thread(
+            _write_dispatch_journal, store, child, phase, status, f"subagent:{stable_id}"
+        )
         if phase == "delegated" and any(
             child.labels.get(label)
             for label in (

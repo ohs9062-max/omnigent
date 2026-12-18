@@ -181,6 +181,109 @@ async def test_cost_budget_is_normalized_and_attached_to_child_policy(
     assert event_posts[0]["data"]["content"] == [{"type": "input_text", "text": "do work"}]
 
 
+def _tree_budget_handler(
+    writes: list[tuple[str, dict[str, Any]]], *, parent_cap: float | None, spent: float
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Like _new_child_handler, with a parent that has a cost_budget policy and some spend."""
+    base = _new_child_handler(writes=writes)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": _PARENT_SESSION,
+                    "agent_id": "ag_parent_constraints",
+                    "labels": {},
+                    "total_cost_usd": spent,
+                },
+            )
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}/policies":
+            data = []
+            if parent_cap is not None:
+                data = [
+                    {
+                        "handler": "omnigent.policies.builtins.cost.cost_budget",
+                        "enabled": True,
+                        "factory_params": {"max_cost_usd": parent_cap},
+                    }
+                ]
+            return httpx.Response(200, json={"object": "list", "data": data})
+        return base(request)
+
+    return handler
+
+
+async def _send_with_parent_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    parent_cap: float | None,
+    spent: float,
+    budget: dict[str, Any] | None,
+    features: str = "harness_controls",
+) -> list[tuple[str, dict[str, Any]]]:
+    monkeypatch.setenv("OMNIGENT_HARNESS_CONTROLS", "1" if features else "0")
+    writes: list[tuple[str, dict[str, Any]]] = []
+    inner: dict[str, Any] = {"input": "do work"}
+    if budget is not None:
+        inner["cost_budget"] = budget
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            _tree_budget_handler(writes, parent_cap=parent_cap, spent=spent)
+        ),
+        base_url="http://server",
+    ) as client:
+        await execute_tool(
+            tool_name="sys_session_send",
+            arguments=json.dumps({"agent": "worker", "title": "t", "args": inner}),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            session_inbox=asyncio.Queue(),
+        )
+    return writes
+
+
+def _child_budget(writes: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    return [b["factory_params"] for p, b in writes if p.endswith("/policies")]
+
+
+@pytest.mark.asyncio
+async def test_child_budget_is_capped_at_parent_remaining_when_controls_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No explicit budget: the child gets the parent's remaining cap; explicit is clamped."""
+    writes = await _send_with_parent_budget(monkeypatch, parent_cap=5.0, spent=1.5, budget=None)
+    assert _child_budget(writes) == [{"max_cost_usd": 3.5}]
+    writes = await _send_with_parent_budget(
+        monkeypatch,
+        parent_cap=5.0,
+        spent=1.5,
+        budget={"max_cost_usd": 10, "ask_thresholds_usd": [1, 4]},
+    )
+    assert _child_budget(writes) == [{"max_cost_usd": 3.5, "ask_thresholds_usd": [1.0]}]
+    writes = await _send_with_parent_budget(
+        monkeypatch, parent_cap=5.0, spent=1.5, budget={"max_cost_usd": 2}
+    )
+    assert _child_budget(writes) == [{"max_cost_usd": 2.0}]
+
+
+@pytest.mark.asyncio
+async def test_child_budget_unchanged_when_flag_off_or_no_parent_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flag off: no extra lookups and no policy; no parent cap or exhausted cap: unchanged."""
+    writes = await _send_with_parent_budget(
+        monkeypatch, parent_cap=5.0, spent=1.0, budget=None, features=""
+    )
+    assert _child_budget(writes) == []
+    writes = await _send_with_parent_budget(monkeypatch, parent_cap=None, spent=1.0, budget=None)
+    assert _child_budget(writes) == []
+    writes = await _send_with_parent_budget(monkeypatch, parent_cap=1.0, spent=2.0, budget=None)
+    assert _child_budget(writes) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "budget",
@@ -430,3 +533,69 @@ async def test_existing_child_rejects_budget_and_effort_changes(
     assert "existing session" in output or "already exists" in output
     assert not any(method in {"POST", "PATCH"} for method, _path in requests)
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_cost_budget_registration_failure_does_not_start_child() -> None:
+    """A 503 on the budget policy deletes the child and sends no start event."""
+    writes: list[tuple[str, dict[str, Any]]] = []
+    deletes: list[str] = []
+    base = _new_child_handler(writes=writes)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/policies"):
+            return httpx.Response(503, text="unavailable")
+        if request.method == "DELETE":
+            deletes.append(request.url.path)
+            return httpx.Response(204)
+        return base(request)
+
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_send",
+            arguments=json.dumps(
+                {
+                    "agent": "worker",
+                    "title": "budgeted",
+                    "args": {"input": "do work", "cost_budget": {"max_cost_usd": 1}},
+                }
+            ),
+            server_client=server_client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            session_inbox=inbox,
+        )
+
+    assert output.startswith("Error: sub-agent not started")
+    assert "503" in output
+    assert not [p for p, _ in writes if p.endswith("/events")]
+    assert deletes == [f"/v1/sessions/{_CHILD_SESSION}"]
+    assert subagent_work.get_subagent_work(_CHILD_SESSION) is None
+
+
+@pytest.mark.asyncio
+async def test_tree_budget_refuses_failed_lookup_and_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.tool_dispatch import _tree_capped_cost_budget
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_CONTROLS", "1")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+        base_url="http://server",
+    ) as client:
+        with pytest.raises(ValueError, match="lookup failed"):
+            await _tree_capped_cost_budget(
+                None, server_client=client, parent_session_id=_PARENT_SESSION
+            )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_tree_budget_handler([], parent_cap=1, spent=1)),
+        base_url="http://server",
+    ) as client:
+        with pytest.raises(ValueError, match="exhausted"):
+            await _tree_capped_cost_budget(
+                None, server_client=client, parent_session_id=_PARENT_SESSION
+            )

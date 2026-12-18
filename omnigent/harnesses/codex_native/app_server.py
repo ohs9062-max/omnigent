@@ -3715,8 +3715,8 @@ def _codex_policy_hooks_settings(
 
     Registers one catch-all (no ``matcher``) command hook on
     ``PreToolUse`` (blocks before execution), ``PostToolUse`` (warns
-    after), and ``UserPromptSubmit`` (blocks a user prompt before the
-    model sees it — the request-phase gate for native sessions, since
+    after), ``Stop`` (the P0 stop gate), and ``UserPromptSubmit`` (blocks a user prompt
+    before the model sees it — the request-phase gate for native sessions, since
     the server-level ``_evaluate_input_policy`` skips native message
     events). ``mcp__*`` tools are filtered out inside the hook itself,
     not by a matcher, so the relay path remains the single MCP
@@ -3746,6 +3746,8 @@ def _codex_policy_hooks_settings(
             "PreToolUse": [{"hooks": [hook]}],
             "PostToolUse": [{"hooks": [hook, observer]}],
             "UserPromptSubmit": [{"hooks": prompt_submit}],
+            # The hook itself no-ops unless the server stamped harness controls.
+            "Stop": [{"hooks": [hook]}],
         }
     }
 

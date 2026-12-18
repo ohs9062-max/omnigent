@@ -101,6 +101,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    HARNESS_CONTROLS = "harness_controls"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
@@ -726,6 +727,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Before reading a pull request with GraphQL, ask GitHub's REST API with ETags "
             "whether it changed, and reuse the last read while it hasn't"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HARNESS_CONTROLS,
+        description=(
+            "Attach the harness control policy bundle to managed sessions and their children"
         ),
         owner="server",
         review_by_release="0.34.0",

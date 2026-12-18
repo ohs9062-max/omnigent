@@ -309,6 +309,73 @@ def _strip_output_annotations(
     return messages
 
 
+_REQUEST_TRUNCATED_MARKER = (
+    "\n[original request truncated to fit the context budget; "
+    "the full text is in the session history]"
+)
+
+
+def _message_text(message: dict[str, Any]) -> str | None:
+    """
+    Return a message's text, or ``None`` when it has no text content.
+
+    :param message: One history message dict.
+    :returns: Concatenated text, e.g. ``"fix the bug"``.
+    """
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and isinstance(b.get("text"), str)
+        )
+    return None
+
+
+def _is_real_user(message: dict[str, Any]) -> bool:
+    """
+    Whether *message* is a user-authored message rather than a synthetic one.
+
+    :param message: One history message dict.
+    :returns: ``False`` for system notices and the Layer 2 summary request.
+    """
+    if message.get("role") != "user" or message.get("type") not in (None, "message"):
+        return False
+    text = (_message_text(message) or "").lstrip()
+    return bool(text) and not text.startswith(("[System:", "[This is an automatically generated"))
+
+
+def _pinned_indices(messages: list[dict[str, Any]]) -> tuple[set[int], int | None, set[int]]:
+    """
+    Pick the items Layer 3 must keep: instructions, the original request and the latest plan.
+
+    :param messages: The messages list.
+    :returns: ``(instruction indices, original-request index, latest plan call+output indices)``.
+    """
+    instructions = {
+        i
+        for i, m in enumerate(messages)
+        if m.get("role") in ("system", "developer") and m.get("type") in (None, "message")
+    }
+    request = next((i for i, m in enumerate(messages) if _is_real_user(m)), None)
+    plan: set[int] = set()
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        name = str(m.get("name") or "").lower()
+        if m.get("type") == "function_call" and ("plan" in name or "todo" in name):
+            plan.add(i)
+            plan.update(
+                j
+                for j in range(i + 1, len(messages))
+                if messages[j].get("type") == "function_call_output"
+                and messages[j].get("call_id") == m.get("call_id")
+            )
+            break
+    return instructions, request, plan
+
+
 def _truncate_oldest(
     messages: list[dict[str, Any]],
     budget: int,
@@ -321,7 +388,10 @@ def _truncate_oldest(
     Preserves tool call pair integrity — never drops a
     ``function_call`` without also dropping its matching
     ``function_call_output``, and vice versa. Drops from the front
-    of the list.
+    of the list, but keeps the instruction items, the first real user message
+    (the original request) and the latest plan tool call until nothing else is
+    left; if they still do not fit, the plan is dropped and then the original
+    request text is truncated with a marker instead of being removed.
 
     :param messages: The messages list to truncate.
     :param budget: Maximum token count for the returned list,
@@ -329,12 +399,40 @@ def _truncate_oldest(
     :param model: LLM model string for token counting.
     :returns: A new messages list with oldest items dropped.
     """
-    result = list(messages)
-    while result and count_tokens(result, model) > budget:
-        drop_count = _pair_aware_drop_count(result)
+    if budget <= 0:
+        raise ValueError("context budget cannot fit an empty message list")
+    instructions, request, plan = _pinned_indices(messages)
+    pinned = set(instructions) | plan | ({request} if request is not None else set())
+    kept = set(range(len(messages)))
+
+    def current() -> list[dict[str, Any]]:
+        return [messages[i] for i in sorted(kept)]
+
+    result = current()
+    while count_tokens(result, model) > budget:
+        loose = [i for i in sorted(kept) if i not in pinned]
+        drop_count = _pair_aware_drop_count([messages[i] for i in loose])
         if drop_count == 0:
             break
-        result = result[drop_count:]
+        kept.difference_update(loose[:drop_count])
+        result = current()
+    if count_tokens(result, model) <= budget:
+        return result
+    kept.difference_update(plan)
+    result = current()
+    if request is not None and request in kept:
+        text = _message_text(messages[request]) or ""
+        while count_tokens(result, model) > budget and text:
+            text = text[: len(text) // 2]
+            cut = dict(messages[request])
+            cut["content"] = (
+                text + _REQUEST_TRUNCATED_MARKER
+                if isinstance(messages[request].get("content"), str)
+                else [{"type": "input_text", "text": text + _REQUEST_TRUNCATED_MARKER}]
+            )
+            result = [cut if i == request else messages[i] for i in sorted(kept)]
+    while result and count_tokens(result, model) > budget:
+        result = result[1:]
     return result
 
 

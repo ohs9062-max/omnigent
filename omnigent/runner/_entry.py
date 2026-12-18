@@ -1932,6 +1932,7 @@ def create_app(
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.identity import (
         EXECUTION_SOURCE_ENV_VAR,
+        HARNESS_CONTROLS_ENV_VAR,
         OMNIGENT_INTERNAL_WS_ORIGIN,
         OMNIGENT_SESSION_ENV_VALUE,
         OMNIGENT_SESSION_ENV_VAR,
@@ -1959,6 +1960,7 @@ def create_app(
     # Only the server's per-session value may reach a harness, never one this
     # runner inherited (for example from a session that launched it).
     os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
+    os.environ.pop(HARNESS_CONTROLS_ENV_VAR, None)  # only the server's stamp may set it
 
     # Keep the harness manager on its default /tmp/omnigent root.
     # Nesting harness UDS paths under caller-provided temp dirs can

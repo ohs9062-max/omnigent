@@ -154,6 +154,10 @@ TH에서 반복된 문제는 지시 미이행, 조사·검증 생략, 문서 미
 - **실행본 분리:**
   - `omni` 설치본은 검증된 커밋으로 빌드한 wheel의 non-editable 설치만 쓴다. editable 설치와 미검증 코드의 자동 반영을 금지한다.
   - 설치본 교체는 승인 후 실행 중 세션을 정리하고 진행한다.
+  - 운영 `omni`와 별도로 개발용 `omni-dev`를 둔다.
+    - 구성: `~/.omni-dev/venv` 설치본, `~/.omni-dev/data`·`~/.omni-dev/config` 데이터·설정, 별도 서버 포트, 기본 `OMNIGENT_FEATURES=harness_controls`. 실행 래퍼는 `~/.local/bin/omni-dev`이다.
+    - 새 기능의 실사용 검증은 `omni-dev`에서 한다. 개발본 교체(`omni-dev stop` → wheel 재설치 → `omni-dev start`)는 운영 서버와 세션에 영향이 없다.
+    - 운영 `omni` 교체는 검증된 마일스톤에서만, 진행 중 턴을 기다려 정리한 뒤 진행한다.
 - **개발 환경과 DB:** 일반 로컬 개발 백엔드는 사용자가 격리를 요청하지 않는 한 `~/.omnigent/chat.db`를 사용하고 건강한 기존 백엔드를 재사용한다. 필요 시 `uv run --no-sync omnigent server --database-uri "sqlite:///$HOME/.omnigent/chat.db"`로 지정한다. `server --background`는 `OMNIGENT_DATABASE_URI="sqlite:///$HOME/.omnigent/chat.db"`를 사용한다. 프론트·호스트는 같은 백엔드를 사용하고 실제 DB URI를 확인한다. 자동 테스트는 격리 DB를 유지하며 실험·회귀 시험이 운영 상태를 변경하지 않게 한다.
 - **검증과 UI:** `feature-map/README.md` 및 관련 기능 지도를 참조한다. 브라우저 실행·스크린샷·녹화·브라우저 E2E는 기존 계약대로 사용자 명시 승인 시 수행한다. 필요한 검증을 승인 제한 때문에 하지 못하면 미검증으로 기록한다. 사용자에게 검증 책임을 떠넘기지 않으며 필요한 경우 재현 명령을 제공한다. UI 개발 명령은 `just dev ui`(UI만), `just dev`(서버·호스트 포함)를 우선 참조한다.
 - **외부 PR 및 폐기:** 승인된 PR에는 기존 템플릿의 필수 항목, 실제 diff, 검증 및 한계를 기록한다. PR용 캡처는 저장소에 커밋하지 않고 개인정보를 제거한다. 기능 폐기 시 제거 목표 버전을 코드·변경 설명에 남긴다.

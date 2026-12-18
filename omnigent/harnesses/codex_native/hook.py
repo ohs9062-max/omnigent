@@ -151,6 +151,8 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         return 0
 
     bridge_dir = Path(args.bridge_dir)
+    if payload.get("hook_event_name") == "Stop":
+        return _main_stop_gate(bridge_dir)
     from omnigent.native import policy_allow_cache
 
     # Read before the session identity: a session switch picks a new
@@ -253,6 +255,63 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
         sys.stdout.write(json.dumps(hook_output))
+    return 0
+
+
+def _main_stop_gate(bridge_dir: Path) -> int:
+    """
+    Ask the server whether this Codex ``Stop`` must continue (harness control P0-4/5/6).
+
+    Codex reads ``{"decision": "block", "reason": ...}`` from a Stop hook as a
+    continuation prompt. The server owns the block cap; any failure lets Codex stop.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: Process exit code. Always ``0``.
+    """
+    try:
+        from omnigent.policies.builtins.harness_controls import harness_controls_stamped
+
+        state = read_bridge_state(bridge_dir)
+        if not harness_controls_stamped() or state is None:
+            return 0
+        relay = read_relay_policy_config(bridge_dir)
+        reauth = None
+        if relay is not None and relay[2] == state.session_id:
+            url = relay_policy_evaluate_url(relay[0])
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {relay[1]}"}
+        else:
+            config = read_policy_hook_config(bridge_dir)
+            server_url = config.get("ap_server_url") if config else None
+            if not isinstance(server_url, str) or not server_url:
+                return 0
+            raw_headers = config.get("ap_auth_headers") if config else None
+            headers = (
+                {str(k): str(v) for k, v in raw_headers.items()}
+                if isinstance(raw_headers, dict)
+                else {}
+            )
+            session_component = urllib.parse.quote(state.session_id, safe="")
+            url = f"{server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
+            reauth = policy_hook_reauth(server_url, headers)
+        resp, error = post_evaluate_with_retry(
+            url,
+            headers,
+            {"event": {"type": "STOP_GATE", "data": {}, "context": {}}},
+            _EVALUATE_POLICY_TIMEOUT_S,
+            "codex stop gate",
+            reauth=reauth,
+            absolute_deadline=time.monotonic() + 8.0,
+        )
+        if resp is None:
+            raise RuntimeError(error or "no response")
+        verdict = resp.json()
+        reason = verdict.get("reason")
+        if verdict.get("result") == "POLICY_ACTION_DENY" and isinstance(reason, str) and reason:
+            sys.stdout.write(
+                json.dumps({"decision": "block", "reason": f"Do not stop yet: {reason}"})
+            )
+    except Exception as exc:  # noqa: BLE001 - the gate must never break a stop.
+        print(f"omnigent codex stop gate: not blocking, evaluation failed: {exc}", file=sys.stderr)
     return 0
 
 

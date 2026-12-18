@@ -3526,9 +3526,16 @@ def create_runner_app(
         resource_registry.set_client_surface(
             session_id, surface_labels.get(CLIENT_SURFACE_LABEL_KEY)
         )
+        resource_registry.set_keep_background(
+            session_id, surface_labels.get("omnigent.keep_background") == "on"
+        )
         resource_registry.set_execution_source(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
+        )
+        resource_registry.set_harness_controls(
+            session_id,
+            init_context.envelope.harness_controls if init_context.envelope is not None else None,
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override

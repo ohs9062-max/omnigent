@@ -100,6 +100,9 @@ OMNIGENT_SESSION_ENV_VALUE = "1"
 # the session's ancestry (omnigent.server.session_provenance); the runner never
 # trusts an inherited value, and only "interactive" means no automation was found.
 EXECUTION_SOURCE_ENV_VAR = "OMNIGENT_EXECUTION_SOURCE"
+# "1" in a launch when the server judged harness controls apply to the session; absent
+# otherwise. Hooks and shells read it instead of their own OMNIGENT_FEATURES.
+HARNESS_CONTROLS_ENV_VAR = "OMNIGENT_HARNESS_CONTROLS"
 ExecutionSource: TypeAlias = Literal["interactive", "automation", "unknown"]
 EXECUTION_SOURCES: frozenset[str] = frozenset({"interactive", "automation", "unknown"})
 

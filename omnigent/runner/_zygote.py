@@ -79,6 +79,8 @@ ZYGOTE_HARNESS_FD_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD"
 # watchdog probes the runner pid explicitly rather than trusting os.getppid()
 # (which is the zygote, not the runner, for a zygote-forked harness).
 ZYGOTE_HARNESS_FORKED_ENV_VAR = "OMNIGENT_HARNESS_ZYGOTE_FORKED"
+# Per-session stamp the server puts in a harness env (see harness_controls_stamped).
+_HARNESS_CONTROLS_ENV = "OMNIGENT_HARNESS_CONTROLS"
 # Test-only seam: when present in a fork payload, the child exits with this code
 # instead of running the real runner. Never set in production launches.
 _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_TEST_CHILD_EXIT"
@@ -595,11 +597,14 @@ class _ZygoteServer:
         try:
             chunk = conn.recv(65536)
         except OSError:
-            chunk = b""
+            if role == "runner":
+                self._drop_runner(conn, terminate_descendants=False)
+                return True
+            return False
         if not chunk:
             if role == "daemon":
                 return False  # daemon gone -> exit; children reparent + self-die
-            self._drop_runner(conn)
+            self._drop_runner(conn, terminate_descendants=False)
             return True
         buf = self._buffers[conn.fileno()]
         buf.extend(chunk)
@@ -800,7 +805,7 @@ class _ZygoteServer:
         finally:
             os._exit(exit_code)
 
-    def _drop_runner(self, conn: socket.socket) -> None:
+    def _drop_runner(self, conn: socket.socket, *, terminate_descendants: bool = True) -> None:
         """Forget a runner whose control socket closed (the runner exited).
 
         Its harness children are SIGTERM'd here. They also self-terminate via
@@ -828,12 +833,37 @@ class _ZygoteServer:
             self._exit_codes.pop(harness_pid, None)
             if harness_pid in self._live:
                 self._orphaned.add(harness_pid)
+                if terminate_descendants:
+                    self._terminate_descendants(harness_pid)
                 # Signal the pid, never the group: everything the zygote forks
                 # shares the zygote's group, so a killpg would take it down too.
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.kill(harness_pid, signal.SIGTERM)
         with contextlib.suppress(OSError):
             conn.close()
+
+    def _terminate_descendants(self, harness_pid: int) -> None:
+        """SIGTERM a dropped runner's harness descendants when the session is stamped.
+
+        Socket read errors skip this cleanup because the runner may still be alive.
+
+        :param harness_pid: Live harness pid whose process subtree should end.
+        """
+        try:
+            import psutil
+
+            proc = psutil.Process(harness_pid)
+            if proc.environ().get(_HARNESS_CONTROLS_ENV) != "1":
+                return
+            children = proc.children(recursive=True)
+        except Exception:  # noqa: BLE001 - unreadable env counts as unstamped; harness still signalled
+            return
+        # Never signal the zygote or a pid it tracks as its own child.
+        protected = {os.getpid(), *self._live}
+        for child in children:
+            if child.pid not in protected:
+                with contextlib.suppress(Exception):
+                    child.terminate()
 
 
 def _send(control_sock: socket.socket, payload: dict[str, Any]) -> None:

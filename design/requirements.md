@@ -336,20 +336,20 @@ O 설치본에서 코드로 확인된 통제 공백이다. 근거는 `design/ana
 
 | ID | 결함 | 관련 요구 | TH 장애 | P | 상태 |
 |---|---|---|---|---|---|
-| HK-01 | 필요한 기능(조사·워커·검증·계획 기록)을 쓰지 않아도 감지·차단 없음. 시작 프롬프트에 사용 지시 없음 | A03 D04 C01 | B07 A05 A06 | P0-4 | 미해결 |
-| HK-02 | Stop·자식 종료는 목표 완료 검증이 아님. 빈 출력 자식도 `completed — produced no output`으로 전달됨(정정: 이전에 근거로 든 `helpers.py:10517–10531`은 텍스트 저장 코드로, 완료 판정과 무관) | E12 E15 K03 K12 | C08 C09 C12 | P0-5 | 미해결 |
-| HK-03 | Bash 최초 명령만 정책 평가. 셸 내부 subprocess·백그라운드 자손 재평가 없음, 기본 sandbox none | C05 C07 K05 | B04 | P0-9 | 미해결 |
-| HK-04 | 자식 예산 정책 등록 실패(HTTP 503) 후에도 자식 dispatch 계속(`runner/tool_dispatch.py:3293–3322`, mock 재현) | I07 | E10 | P0-7 | 미해결 |
+| HK-01 | 필요한 기능(조사·워커·검증·계획 기록)을 쓰지 않아도 감지·차단 없음. 시작 프롬프트에 사용 지시 없음 | A03 D04 C01 | B07 A05 A06 | P0-4 | 부분 해결: `harness_controls`가 켜진 세션은 위임 기록이 있으면 계획과 검증 단계를 요구한다. 미완료 계획 단계도 Stop에서 감지한다. 위임 없는 비단순 작업과 필수 문서 열람의 감지는 남았다. |
+| HK-02 | Stop·자식 종료는 목표 완료 검증이 아님. 빈 출력 자식도 `completed — produced no output`으로 전달됨(정정: 이전에 근거로 든 `helpers.py:10517–10531`은 텍스트 저장 코드로, 완료 판정과 무관) | E12 E15 K03 K12 | C08 C09 C12 | P0-5 | 부분 해결: Claude·Codex Stop 관문이 실행 중 자식과 미완료 계획을 감지하고, 두 차례 차단 후에는 미해결 상태를 기록한다. 턴별 차단 횟수와 미수거 결과의 판정은 남았다. |
+| HK-03 | Bash 최초 명령만 정책 평가. 셸 내부 subprocess·백그라운드 자손 재평가 없음, 기본 sandbox none | C05 C07 K05 | B04 | P0-9 | 부분 해결: 적용 스탬프가 있는 독립 POSIX 셸의 생존 자손을 세션에서 추적한다. 일반 helper·bwrap에는 신원 전달 경로가 필요하다. sandbox 기본값 변경은 OD-6 결정 대상이다. |
+| HK-04 | 자식 예산 정책 등록 실패(HTTP 503) 후에도 자식 dispatch 계속(`runner/tool_dispatch.py:3293–3322`, mock 재현) | I07 | E10 | P0-7 | 해결: 예산 정책 등록 실패 시 자식을 시작하지 않고 정리(단위 테스트, 관문 없음) (2026-12-17 P0, `design/designs/p0-core-controls.md`) |
 | HK-05 | 429 쿼터 소진도 조건 불변으로 최대 7회 재시도, Retry-After 미반영, 공급자 계열 차단 없음 | I14 J06 J12 | E07 | P1-16 | 미해결 |
 | HK-06 | 같은 작업 공간 자식 간 파일 쓰기 격리 없음, 후속 자식 생성 전 이전 자식 정지 확인 없음 | L02 B11 | F06 F07 | P1-18 | 미해결 |
-| HK-07 | 사용자 원문 전체를 워커·검증자에 전달하는 계약 없음(부모가 다시 쓴 지시만 전달. 2026-12-17 실데이터에서 재확인: 자식 2개에 서로 다른 재작성 지시가 감) | A07 A08 | C01 XA01 | P0-2 | 부분 해결: spawn 생성·첫 send 경로에 원문 블록(4,000자 상한, 8,000자 메시지 상한 초과 시 생략). 미적용: 관리 배치 `initial_input`·config_path 경로 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
-| HK-08 | zygote가 그룹이 아닌 PID에만 신호, 기동 정리는 소켓 보유 PID만 대상 → 하네스 자손 잔존 가능 | J11 | F04 | P0-10 | 미해결 |
-| HK-09 | 같은 파일 재열람 억제 없음, 호출마다 누적 문맥 재전송 | I10 I11 I19 | E02 E04 | P0-8 | 미해결 |
-| HK-10 | 서버 기본 정책 목록 비어 있음, 운영 DB 정책 0건(평가 경로는 작동하나 요구 정책이 없음) | C11 | B01 | P0-1 | 미해결 |
+| HK-07 | 사용자 원문 전체를 워커·검증자에 전달하는 계약 없음(부모가 다시 쓴 지시만 전달. 2026-12-17 실데이터에서 재확인: 자식 2개에 서로 다른 재작성 지시가 감) | A07 A08 | C01 XA01 | P0-2 | 부분 해결: 지원하는 위임 경로에 최초·최신 원문 참조, 해시 및 잘림 표시를 붙인다. 참조를 넣을 공간도 부족하면 러너에 경고를 남긴다. 전체 검증자 경로의 계약 충족은 미확인이다. |
+| HK-08 | zygote가 그룹이 아닌 PID에만 신호, 기동 정리는 소켓 보유 PID만 대상 → 하네스 자손 잔존 가능 | J11 | F04 | P0-10 | 부분 해결: 적용 스탬프가 있는 고아 러너의 자손을 기동 시 탐색한다. 러너 소켓 오류·EOF만으로 자손을 종료하지 않는다. 실제 종료와 재부모화 자손의 귀속을 확인할 경로는 남았다. |
+| HK-09 | 같은 파일 재열람 억제 없음, 호출마다 누적 문맥 재전송 | I10 I11 I19 | E02 E04 | P0-8 | 부분 해결: 요약 실패 시 절단, 예산 경계 및 중요 요청 보존이 보강됐다. 롤오버 시 계획·근거 보존과 인계 후 재개는 미확인이다. |
+| HK-10 | 서버 기본 정책 목록 비어 있음, 운영 DB 정책 0건(평가 경로는 작동하나 요구 정책이 없음) | C11 | B01 | P0-1 | 부분 해결: `harness_controls` 묶음에 셸 승인·거부 규칙이 추가됐다. 이미 시작한 러너와 훅의 스탬프에 플래그 변경이 반영되는지 검증이 남았다. |
 | HK-11 | 결과 상태가 completed/failed/cancelled 3종뿐. 빈 출력, 승인 대기 중 보관, 비네이티브 idle이 모두 completed로 전달되고, idle completed는 나중에 failed로 덮어써짐(`runner/app.py:9138-9146`, `runner/subagent_work.py:1031-1045`) | K03 K06 K12 E13 | C09 A09 | P0-5 | 부분 해결: 출력 없음→incomplete, 미확정 idle→completed (unconfirmed idle), no-output 표식 처리. 미해결: 보관·종료 전 닫힘 구분(러너에 신호 없음, 서버 이벤트 필요) (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-12 | 결과를 큐에 넣는 시점에 `delivered=True` 표시(`runner/subagent_work.py:1211`). 큐는 메모리에 있고 1000건 초과 시 가장 오래된 항목을 버림. 모델 소비 전에 턴·프로세스가 죽으면 재전달되지 않을 수 있음 | K06 J09 | F03 | P0-10 | 부분 해결: 전체 포맷 후 영수증 기록, 실패 시 영수증 없는 항목만 재큐. 남은 창: drain 반환 뒤 도구 결과 영속화 전 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-13 | 워커 결과 12,000자 초과분은 잘리고 조회 안내만 붙음(`runner/tool_dispatch.py:259`). 산출물 경로를 따로 전달하지 않음. wake 알림에는 본문이 없어 반영이 모델의 `sys_read_inbox` 호출에 달림 | K06 K11 D10 | C09 | P1-15 | 부분 해결: 12,000자 안에서 앞 8,000+끝 4,000 보존과 조회 안내. 미해결: 변경 파일 목록(러너에 자식별 레지스트리 없음) (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
-| HK-14 | 저널 종류 `dispatch`·`dispatch_result`는 "Omnigent가 기록"으로 선언됐으나 기록 코드가 없음(`server/session_journal.py:95`). 위임과 결과 수신이 저널에 남지 않음. 운영 DB 저널 0건 | E04 H01 K01 K02 | F01 F02 | P0-3 | 해결: 서버가 부모 저널에 dispatch·dispatch_result 기록(e2e 4건씩 확인). 예외: native 완료 대기로 반환 이벤트를 건너뛰는 분기 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
+| HK-14 | 저널 종류 `dispatch`·`dispatch_result`는 "Omnigent가 기록"으로 선언됐으나 기록 코드가 없음(`server/session_journal.py:95`). 위임과 결과 수신이 저널에 남지 않음. 운영 DB 저널 0건 | E04 H01 K01 K02 | F01 F02 | P0-3 | 해결: 서버가 부모 저널에 dispatch·dispatch_result 기록. 저널 쓰기 실패 후 재시도 시 누락 수정(멱등키로 중복 없음) (2026-12-17 P0, `design/designs/p0-core-controls.md`) |
 | HK-15 | 자식 알림마다 부모 모델 턴이 열림. 이미 수거한 뒤의 빈 inbox 턴, 닫힌 자식의 승인 해소 알림 턴(실데이터 2건) 발생 | I12 I09 K08 | E06 | P1-15 | 부분 해결: 빈 inbox면 wake 예약 안 함, 닫힌 자식 승인 해소 알림 차단. 남은 창: 예약 후 POST 전 수거 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-16 | 워커 실행 시간, 재시도 이력, 턴별 비용 이력, 세션별 산출물 목록이 기록되지 않음. 부모 세션은 토큰 수 없이 비용만 남음(실데이터) | I03 I04 K02 G04 | E11 | P0-7 | 부분 해결: dispatch_result에 실행 시간·토큰·비용. 미해결: 재시도 횟수, 턴별 비용, 산출물 목록, 위임 시 권한 모드 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-17 | spawn 시 자식 permission_mode를 지정하지 않으면 기본값(`ask-for-approval`)이 적용됨. 실데이터에서 자식이 승인 대기 중 보관되고 보고서를 만들지 못함 | B04 E11 | A05 | P1-12 | 부분 해결: Claude↔Codex 교차 하네스도 같은 개념의 모드 상속(넓히지 않음). 미해결: 부모가 default·plan·read-only·skip 모드면 기본값 유지 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |

@@ -2586,3 +2586,19 @@ def test_usage_tree_rows_sum_each_ancestor_like_full_rows(db_uri: str) -> None:
         assert tree_usage == usage
         assert ancestor_ids_from_tree(tree, grandchild.id) == [child.id, root.id]
         assert [_sum_subtree_usage(tree, node) for node in (child.id, root.id)] == expected
+
+
+def test_sum_subtree_usage_counts_parent_and_each_child_once() -> None:
+    """Root sums every member once (no double counting); a child sees only its subtree (P0-7)."""
+    from omnigent.runtime.policies.builder import _sum_subtree_usage
+    from omnigent.stores.conversation_store import SpawnTreeUsage
+
+    tree = [
+        SpawnTreeUsage("root", None, {"total_cost_usd": 1.0}),
+        SpawnTreeUsage("kid_a", "root", {"total_cost_usd": 0.5}),
+        SpawnTreeUsage("kid_b", "root", {"total_cost_usd": 0.25}),
+        SpawnTreeUsage("grandkid", "kid_a", {"total_cost_usd": 0.125}),
+    ]
+    assert _sum_subtree_usage(tree, "root")["total_cost_usd"] == 1.875
+    assert _sum_subtree_usage(tree, "kid_a")["total_cost_usd"] == 0.625
+    assert _sum_subtree_usage(tree[::-1], "root")["total_cost_usd"] == 1.875

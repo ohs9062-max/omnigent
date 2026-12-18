@@ -91,6 +91,30 @@ def _store_execution_source(session: Conversation, conversations: ConversationSt
         return "unknown"
 
 
+def _harness_controls_stamp(
+    session: Conversation, conversations: ConversationStore | None
+) -> bool:
+    """Whether harness controls apply to *session*; the flag and own label cost no read."""
+    from omnigent.policies.builtins.harness_controls import harness_controls_apply
+
+    try:
+        if not harness_controls_apply(session.labels):
+            return False
+        if session.root_conversation_id == session.id:
+            return True
+        if conversations is None:
+            from omnigent.server import session_live_state
+
+            conversations = session_live_state.conversation_store()
+        root = (
+            conversations.get_conversation(session.root_conversation_id) if conversations else None
+        )
+        return harness_controls_apply(session.labels, root.labels if root is not None else None)
+    except Exception:  # An unreadable root leaves the controls off for this launch.
+        _logger.warning("harness controls lookup failed for session %s", session.id, exc_info=True)
+        return False
+
+
 async def with_execution_source(
     payload: dict[str, object],
     session: Conversation,
@@ -101,7 +125,8 @@ async def with_execution_source(
     """Stamp the session's provenance on a session-init *payload*.
 
     The runner exports it to every harness launch as ``OMNIGENT_EXECUTION_SOURCE``.
-    It is ``"unknown"`` whenever the store is unavailable or the lookup fails.
+    It is ``"unknown"`` whenever the store is unavailable or the lookup fails. The same
+    envelope carries ``harness_controls`` (the server's per-session decision) when it applies.
 
     :param payload: A body from
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
@@ -117,4 +142,12 @@ async def with_execution_source(
         return payload
     async with store_slots or nullcontext():
         source = await asyncio.to_thread(_store_execution_source, session, conversations)
-    return {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "execution_source": source}}
+    stamped = {**envelope, "execution_source": source}
+    from omnigent.policies.builtins.harness_controls import harness_controls_apply
+
+    # Flag off or the session opted out: no thread hop and no store read.
+    if harness_controls_apply(session.labels) and await asyncio.to_thread(
+        _harness_controls_stamp, session, conversations
+    ):
+        stamped["harness_controls"] = True
+    return {**payload, SESSION_INIT_PAYLOAD_KEY: stamped}

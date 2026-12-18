@@ -126,7 +126,7 @@ def test_write_codex_policy_hooks_file_no_symlink_unchanged(tmp_path: Path) -> N
     _write_codex_policy_hooks_file(codex_home, bridge_dir, sys.executable)
 
     payload = json.loads((codex_home / "hooks.json").read_text())
-    assert set(payload["hooks"]) == {"PreToolUse", "PostToolUse", "UserPromptSubmit"}
+    assert set(payload["hooks"]) == {"PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"}
 
 
 def test_write_codex_policy_hooks_file_merges_router_hooks(tmp_path: Path) -> None:
@@ -158,7 +158,7 @@ def test_write_codex_policy_hooks_file_merges_router_hooks(tmp_path: Path) -> No
     assert any("codex_router_hook" in c and "--session-id conv_abc" in c for c in commands)
     assert any("codex_policy_hook" in c or "policy" in c for c in commands)
     # The user's own hook survives alongside our route-subagent gate.
-    assert hooks["Stop"][0]["hooks"][0]["command"] == "echo bye"
+    assert "echo bye" in [h["command"] for e in hooks["Stop"] for h in e["hooks"]]
 
 
 def test_user_prompt_submit_carries_the_route_turn_hook(tmp_path: Path) -> None:

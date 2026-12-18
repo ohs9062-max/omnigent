@@ -1,0 +1,321 @@
+"""Harness control bundle: gate (flag + session opt-out), inheritance and the spawn rule."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from omnigent.entities import Conversation
+from omnigent.policies.builtins.harness_controls import (
+    HARNESS_CONTROLS_LABEL_KEY,
+    harness_controls,
+    harness_controls_apply,
+)
+from omnigent.policies.types import EvaluationContext
+from omnigent.runtime.policies.builder import any_policies_apply, build_policy_engine
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.spec.parser import parse
+from omnigent.spec.types import AgentSpec, Phase, PolicyAction
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+_SPAWN = {
+    "name": "sys_session_create",
+    "arguments": {"agent_id": "ag_1", "permission_mode": "bypassPermissions"},
+}
+
+
+def _spec(tmp_path: Path) -> AgentSpec:
+    (tmp_path / "config.yaml").write_text("spec_version: 1\nname: hc-probe\n")
+    return parse(tmp_path)
+
+
+async def _decide(engine: object, content: dict[str, object]) -> PolicyAction:
+    result = await engine.evaluate(  # type: ignore[attr-defined]
+        EvaluationContext(phase=Phase.TOOL_CALL, content=content, tool_name=content["name"])
+    )
+    return result.action
+
+
+def test_gate_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    assert not harness_controls_apply()
+
+
+def test_gate_on_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    assert harness_controls_apply()
+    assert harness_controls_apply({}, None)
+    assert not harness_controls_apply({}, {HARNESS_CONTROLS_LABEL_KEY: "off"})
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls,-harness_controls")
+    assert not harness_controls_apply()
+
+
+def test_bad_features_env_leaves_gate_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "no_such_feature")
+    assert not harness_controls_apply()
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "full-access", "yolo"])
+def test_rule_denies_approval_skipping_spawn(mode: str) -> None:
+    event = {
+        "type": "tool_call",
+        "data": {"name": "sys_session_create", "arguments": {"permission_mode": mode}},
+    }
+    assert harness_controls(event)["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"name": "sys_session_create", "arguments": {"permission_mode": "plan"}},
+        {"name": "sys_session_create", "arguments": {}},
+        {"name": "sys_session_send", "arguments": {"permission_mode": "bypassPermissions"}},
+    ],
+)
+def test_rule_allows_other_calls(data: dict[str, object]) -> None:
+    assert harness_controls({"type": "tool_call", "data": data})["result"] == "ALLOW"
+    assert harness_controls({"type": "request", "data": data})["result"] == "ALLOW"
+
+
+@pytest.mark.asyncio
+async def test_flag_off_attaches_nothing(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    conv = conversation_store.create_conversation()
+    engine = build_policy_engine(
+        spec=_spec(tmp_path), conversation_id=conv.id, conversation_store=conversation_store
+    )
+    assert await _decide(engine, _SPAWN) == PolicyAction.ALLOW
+
+
+@pytest.mark.asyncio
+async def test_flag_on_denies_in_parent_and_child(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    spec = _spec(tmp_path)
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    assert child.root_conversation_id == parent.id
+    for conv in (parent, child):
+        engine = build_policy_engine(
+            spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+        )
+        assert await _decide(engine, _SPAWN) == PolicyAction.DENY
+        ok = {"name": "sys_session_create", "arguments": {"agent_id": "ag_1"}}
+        assert await _decide(engine, ok) == PolicyAction.ALLOW
+
+
+@pytest.mark.asyncio
+async def test_opt_out_label_on_root_covers_child(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    spec = _spec(tmp_path)
+    parent = conversation_store.create_conversation(labels={HARNESS_CONTROLS_LABEL_KEY: "off"})
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    for conv in (parent, child):
+        engine = build_policy_engine(
+            spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+        )
+        assert await _decide(engine, _SPAWN) == PolicyAction.ALLOW
+
+
+def test_fast_path_follows_the_gate(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = _spec(tmp_path)
+    conv: Conversation = conversation_store.create_conversation()
+
+    def applies() -> bool:
+        return any_policies_apply(
+            spec=spec,
+            conversation_id=conv.id,
+            default_policies=None,
+            policy_store=None,
+            phase=Phase.TOOL_CALL,
+            tool_name="sys_session_create",
+            conversation=conv,
+        )
+
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    assert not applies()
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    assert applies()
+
+
+def _shell(command: str) -> dict[str, object]:
+    return {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push",
+        "git push origin feature",
+        "cd repo && git push -u origin HEAD",
+        "git -C /x push origin feature",
+        "sudo git push",
+        "bash -c 'git push origin x'",
+        "git push --force origin feature",  # force off main is only an ASK
+        "git checkout main && git merge feature",
+        "git switch master; git rebase feature",
+        "git rebase origin/main main",
+        "git reset --hard",
+        "git reset --hard HEAD~2",
+        "rm -rf build",
+        "rm -r -f src/old",
+        "rm --recursive /home/u/data",
+        "rm -rf /tmp/a /home/u/b",
+        "rm -rf /tmp/../etc",  # parent traversal is not a temp path
+        "kill 123",
+        "pkill -f server",
+        "sleep 1; killall node",
+        "git config --global user.name x",
+        "git config --system core.editor vim",
+        "echo 'export X=1' >> ~/.bashrc",
+        "echo x > $HOME/.zshrc",
+        "echo x |tee -a ~/.profile",
+        "sed -i 's/a/b/' ~/.gitconfig",
+        "uv tool install ruff",
+        "pip install --user requests",
+        "python3 -m pip install --user x",
+        "npm install -g typescript",
+        "npm i --global x",
+        "pnpm add -g x",
+    ],
+)
+def test_shell_rule_asks_for_approval_required_actions(command: str) -> None:
+    decision = harness_controls(_shell(command))
+    assert decision["result"] == "ASK", command
+    assert "\n" not in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git merge feature",
+        "git rebase main",
+        "git merge --abort",
+        "git checkout -b feature main && git merge x",
+        "git -C dir push --force",
+        "git push --force-with-lease origin feature",
+        "echo ok && git -C dir rebase 'feature x'",
+        "git -C dir push origin 'HEAD:feature'",
+    ],
+)
+def test_git_operations_require_approval(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "ASK"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --no-verify origin x",
+        "git commit --no-verify -m wip",
+        "git commit -n -m wip",
+        "git commit -anm wip",
+        "cd r && git commit -m ok --no-verify",
+        "git push --force origin main",
+        "git push -f origin master",
+        "git push origin +main",
+        "git push --force-with-lease origin HEAD:main",
+        "git push origin :main",
+        "git push -uf origin refs/heads/main",
+        "ls && git push --force origin main",
+        "git -C dir push origin '+HEAD:main'",
+    ],
+)
+def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "DENY", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "git commit -m 'fix: note about --no-verify'",
+        "git commit -mnote",
+        "git log --oneline | head",
+        "git reset --soft HEAD~1",
+        "git config --global --get user.name",
+        "git config --global --list",
+        "git config user.name x",
+        "git config --global user.name",
+        "rm file.txt",
+        "rm -rf /tmp/work /var/tmp/x",
+        "rm -rf $TMPDIR/x",
+        "kill -0 123",
+        "kill -l",
+        "echo hi >> notes.txt",
+        "echo hi >> ~/notes.txt",
+        "cat ~/.bashrc",
+        "uv tool list",
+        "uv pip install x",
+        "pip install requests",
+        "npm install",
+        "npm install --save-dev x",
+        "echo 'git push' > /dev/null",
+        "ls -la",
+    ],
+)
+def test_shell_rule_allows_everything_else(command: str) -> None:
+    assert harness_controls(_shell(command))["result"] == "ALLOW", command
+
+
+def test_shell_rule_only_reads_shell_tools_and_string_commands() -> None:
+    other = {"type": "tool_call", "data": {"name": "Read", "arguments": {"command": "git push"}}}
+    assert harness_controls(other)["result"] == "ALLOW"
+    assert harness_controls(_shell(123))["result"] == "ALLOW"  # type: ignore[arg-type]
+    assert harness_controls({"type": "tool_call", "data": {"name": "Bash"}})["result"] == "ALLOW"
+
+
+def test_deny_wins_over_an_earlier_ask_in_one_command() -> None:
+    assert harness_controls(_shell("rm -rf build; git push --no-verify"))["result"] == "DENY"
+
+
+def test_a_failing_rule_allows_and_later_rules_still_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.policies.builtins import harness_controls as hc
+
+    def boom(event: dict[str, object]) -> None:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(hc, "_RULES", (boom, hc._shell_approval_rule))
+    assert harness_controls(_shell("git push"))["result"] == "ASK"
+
+
+def test_stamp_reader() -> None:
+    from omnigent.policies.builtins.harness_controls import harness_controls_stamped
+
+    assert harness_controls_stamped({"OMNIGENT_HARNESS_CONTROLS": "1"})
+    assert not harness_controls_stamped({"OMNIGENT_HARNESS_CONTROLS": "0"})
+    assert not harness_controls_stamped({})
+
+
+def test_flag_definition_stays_default_off_so_the_env_shortcut_is_exact() -> None:
+    from omnigent.server.feature_flags import FEATURE_DEFINITIONS, Feature
+
+    (definition,) = [d for d in FEATURE_DEFINITIONS if d.feature is Feature.HARNESS_CONTROLS]
+    assert not definition.default_enabled and definition.follows is None
+
+
+def test_flag_off_does_not_resolve_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server import feature_flags
+
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+
+    def fail(*_a: object, **_k: object) -> None:
+        raise AssertionError("resolved on the off path")
+
+    monkeypatch.setattr(feature_flags, "resolve_feature_flags", fail)
+    assert not harness_controls_apply({}, {})
