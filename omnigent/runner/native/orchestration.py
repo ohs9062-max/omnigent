@@ -1428,6 +1428,28 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
     return role_relaunch_args(harness, labels, launch_args)
 
 
+# A worker's compaction point under harness controls: replaying a 76-call Codex worker
+# that grew to 193k tokens, compacting at 80k cut its cached input by about half.
+WORKER_AUTO_COMPACT_WINDOW = 80_000
+
+
+def _worker_auto_compact_window(
+    window: int | None,
+    session_init: RunnerSessionInitEnvelope | None,
+    *,
+    disabled: bool,
+) -> int | None:
+    """*window*, or the worker default for a child the server stamped with harness controls.
+
+    An explicit window or an explicit "off" wins; roots and unstamped sessions are unchanged.
+    """
+    if window is not None or disabled or session_init is None:
+        return window
+    if session_init.harness_controls and session_init.snapshot.parent_session_id:
+        return WORKER_AUTO_COMPACT_WINDOW
+    return None
+
+
 async def _kiro_native_launch_config(
     *,
     session_id: str,
@@ -1721,10 +1743,14 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
-    window = auto_compact_window_for_launch(
-        labels if isinstance(labels, dict) else None,
-        requested_window=auto_compact_window,
-        requested_off=auto_compact_disabled,
+    window = _worker_auto_compact_window(
+        auto_compact_window_for_launch(
+            labels if isinstance(labels, dict) else None,
+            requested_window=auto_compact_window,
+            requested_off=auto_compact_disabled,
+        ),
+        session_init,
+        disabled=auto_compact_disabled,
     )
     # The configured wrapper's args precede the generated overrides, so an explicit limit
     # there wins.
@@ -10902,10 +10928,14 @@ async def _auto_create_claude_terminal(
     claude_labels = (
         session_init.snapshot.labels if session_init is not None else launch_metadata.labels
     )
-    claude_window = auto_compact_window_for_launch(
-        claude_labels,
-        requested_window=auto_compact_window,
-        requested_off=auto_compact_disabled,
+    claude_window = _worker_auto_compact_window(
+        auto_compact_window_for_launch(
+            claude_labels,
+            requested_window=auto_compact_window,
+            requested_off=auto_compact_disabled,
+        ),
+        session_init,
+        disabled=auto_compact_disabled,
     )
     startup_instructions = await _native_startup_instructions(
         agent_spec,

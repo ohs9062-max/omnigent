@@ -799,3 +799,33 @@ async def test_rate_limit_past_the_wait_is_named(
     assert len(client.urls) == reads
     assert retry_sleeps == delays
     assert sum(delays) <= _orchestration._LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
+
+
+@pytest.mark.parametrize(
+    ("window", "disabled", "stamped", "parent", "expected"),
+    [
+        (None, False, True, "conv_root", 80_000),  # stamped worker gets the default
+        (None, False, True, None, None),  # a root keeps the Codex default
+        (None, False, False, "conv_root", None),  # controls off: unchanged
+        (None, False, None, "conv_root", None),  # older server: unchanged
+        (250_000, False, True, "conv_root", 250_000),  # an explicit window wins
+        (None, True, True, "conv_root", None),  # an explicit "off" wins
+    ],
+)
+def test_worker_auto_compact_window(window, disabled, stamped, parent, expected) -> None:
+    from omnigent.runner.native.orchestration import (
+        WORKER_AUTO_COMPACT_WINDOW,
+        _worker_auto_compact_window,
+    )
+    from omnigent.runner.session_init_protocol import (
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    assert WORKER_AUTO_COMPACT_WINDOW == 80_000
+    envelope = RunnerSessionInitEnvelope.model_construct(
+        snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1, parent_session_id=parent),
+        harness_controls=stamped,
+    )
+    assert _worker_auto_compact_window(window, envelope, disabled=disabled) == expected
+    assert _worker_auto_compact_window(window, None, disabled=disabled) == window
