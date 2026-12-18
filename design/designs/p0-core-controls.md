@@ -5,7 +5,7 @@
 - 근거: `design/analysis/omnigent-current-state.md`, `design/analysis/기록전달검증.md`, `design/analysis/Omnigent-장애재발조사.md`
 
 ## 2. 원칙
-- **단일 관문:** 새 강제 동작은 모두 릴리스 플래그 `harness_controls`(기본 Off, `OMNIGENT_FEATURES`) 하나 뒤에 둔다. 꺼져 있으면 기존 동작과 같다.
+- **단일 관문:** 새 강제 동작은 모두 릴리스 플래그 `harness_controls`(기본 On — 2026-12-18 HD-15 개정, 끄려면 `OMNIGENT_FEATURES=-harness_controls`) 하나 뒤에 둔다. 꺼져 있으면 기존 동작과 같다.
   - 세션 단위 끄기는 기존 session label·override를 쓴다(C12).
   - 단, 명백한 결함 수정(HK-04 예산 등록 실패 후 자식 시작)은 관문 없이 고친다.
 - **재사용:** 정책 엔진(필수 가드 결합 지점 `runtime/policies/builder.py`), 네이티브 Hook(Stop), 세션 저널(plan·status), inbox·자식 상태, 기존 비용 정책을 쓴다. 새 Shim·감시 프로세스·스키마·API는 만들지 않는다.

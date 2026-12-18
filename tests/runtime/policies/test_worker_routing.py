@@ -167,8 +167,8 @@ def test_fast_path_opens_for_shell_calls_only(
             conversation=conv,
         )
 
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     assert applies("Bash")
     assert not applies("Read")
-    monkeypatch.setenv(FEATURES_ENV_VAR, "-worker_token_controls")
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls,-worker_token_controls")
     assert not applies("Bash")

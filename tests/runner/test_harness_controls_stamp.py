@@ -61,7 +61,7 @@ def _envelope(body: dict) -> dict:
 
 
 async def test_flag_off_stamps_nothing(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     conversations = SqlAlchemyConversationStore(db_uri)
     root = conversations.create_conversation(agent_id=_AGENT_ID)
     child = conversations.create_conversation(agent_id=_AGENT_ID, parent_conversation_id=root.id)

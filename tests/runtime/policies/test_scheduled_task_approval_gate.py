@@ -14,6 +14,7 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies.builder import any_policies_apply, build_policy_engine
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.spec.parser import parse
 from omnigent.spec.types import AgentSpec, Phase, PolicyAction
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -116,7 +117,9 @@ def test_no_policy_fast_path_skips_ungated_scheduled_task_tools(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
     tool_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")  # no harness control bundle
     spec, conv = _no_guardrails_spec(tmp_path, conversation_store)
     assert not any_policies_apply(
         spec=spec,

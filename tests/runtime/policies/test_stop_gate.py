@@ -51,7 +51,7 @@ def stamped(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_flag_off_never_blocks(conversation_store, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     conv = conversation_store.create_conversation()
     _plan(conversation_store, conv.id)
     assert evaluate_stop_gate(conversation_store, conv) == []
@@ -165,7 +165,7 @@ def test_evaluation_error_marks_unresolved(conversation_store, on, monkeypatch) 
 
 def test_flag_off_does_no_query_and_no_label_write(conversation_store, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     conv = conversation_store.create_conversation()
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     for name in ("get_conversation", "get_labels", "set_labels", "delete_label"):
         monkeypatch.setattr(conversation_store, name, lambda *_a, **_k: pytest.fail("touched"))
     monkeypatch.setattr(
@@ -242,7 +242,7 @@ def test_duplicate_check_is_off_with_flag_off_or_opt_out(conversation_store, mon
         parent_conversation_id=parent.id, title="job", sub_agent_name="w"
     )
     conversation_store.set_session_live_status(child.id, "running")
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     refuse_duplicate_running_child(conversation_store, parent, "w", "job")
     monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
     conversation_store.set_labels(parent.id, {HARNESS_CONTROLS_LABEL_KEY: "off"})

@@ -25,6 +25,7 @@ import pytest
 
 from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies.builder import any_policies_apply, build_policy_engine
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.spec.types import (
     AgentSpec,
     FunctionPolicySpec,
@@ -270,6 +271,7 @@ async def test_two_limit_instances_count_each_call_once(
 
 def test_any_policies_apply_sees_child_only_guardrails(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A bundle whose ONLY guardrails live on the child must not fast-path.
 
@@ -277,6 +279,7 @@ def test_any_policies_apply_sees_child_only_guardrails(
     ``any_policies_apply`` is False; with the root spec carrying no
     policies, a child-declared guardrail would never be enforced.
     """
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")  # no harness control bundle
     child = _make_child_conversation(conversation_store)
     spec = _bundle_spec(parent_limit=None, child_limit=3)
     assert any_policies_apply(

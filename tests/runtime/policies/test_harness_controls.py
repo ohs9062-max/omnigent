@@ -37,8 +37,10 @@ async def _decide(engine: object, content: dict[str, object]) -> PolicyAction:
     return result.action
 
 
-def test_gate_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gate_on_by_default_and_off_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    assert harness_controls_apply()
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     assert not harness_controls_apply()
 
 
@@ -51,8 +53,10 @@ def test_gate_on_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not harness_controls_apply()
 
 
-def test_bad_features_env_leaves_gate_off(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unreadable_features_naming_the_gate_leave_it_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FEATURES_ENV_VAR, "no_such_feature")
+    assert harness_controls_apply()  # a value not naming the feature keeps the default
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls,no_such_feature")
     assert not harness_controls_apply()
 
 
@@ -84,7 +88,7 @@ async def test_flag_off_attaches_nothing(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     conv = conversation_store.create_conversation()
     engine = build_policy_engine(
         spec=_spec(tmp_path), conversation_id=conv.id, conversation_store=conversation_store
@@ -148,7 +152,7 @@ def test_fast_path_follows_the_gate(
             conversation=conv,
         )
 
-    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
     assert not applies()
     monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
     assert applies()
@@ -302,20 +306,20 @@ def test_stamp_reader() -> None:
     assert not harness_controls_stamped({})
 
 
-def test_flag_definition_stays_default_off_so_the_env_shortcut_is_exact() -> None:
+def test_flag_definition_stays_default_on_so_the_env_shortcut_is_exact() -> None:
     from omnigent.server.feature_flags import FEATURE_DEFINITIONS, Feature
 
     (definition,) = [d for d in FEATURE_DEFINITIONS if d.feature is Feature.HARNESS_CONTROLS]
-    assert not definition.default_enabled and definition.follows is None
+    assert definition.default_enabled and definition.follows is None
 
 
-def test_flag_off_does_not_resolve_features(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_does_not_resolve_features(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.server import feature_flags
 
     monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
 
     def fail(*_a: object, **_k: object) -> None:
-        raise AssertionError("resolved on the off path")
+        raise AssertionError("resolved on the default path")
 
     monkeypatch.setattr(feature_flags, "resolve_feature_flags", fail)
-    assert not harness_controls_apply({}, {})
+    assert harness_controls_apply({}, {})

@@ -741,6 +741,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.WORKER_TOKEN_CONTROLS,

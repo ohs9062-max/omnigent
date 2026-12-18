@@ -36,6 +36,7 @@ from fastapi import FastAPI
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -298,6 +299,7 @@ async def test_no_policy_allow_carries_configured_cache_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With no policies, ALLOW tells the runner how long it may reuse the answer."""
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")  # no harness control bundle
     _patch_allow_cache(monkeypatch, lambda: 30.0)
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])

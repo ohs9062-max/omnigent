@@ -33,7 +33,7 @@ _ALLOW: _Json = {"result": "ALLOW"}
 
 def harness_controls_apply(*label_maps: Mapping[str, str] | None) -> bool:
     """
-    Whether harness controls apply to a session: flag on and no label opts it out.
+    Whether harness controls apply to a session: flag on (the default) and no label opts it out.
 
     Reads ``OMNIGENT_FEATURES`` of the calling process at call time. Only the server decides
     for a session; other processes read its stamp with :func:`harness_controls_stamped`.
@@ -43,14 +43,13 @@ def harness_controls_apply(*label_maps: Mapping[str, str] | None) -> bool:
     """
     from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 
-    # Off by default and never named in the env: skip the full resolve on every tool call.
-    if Feature.HARNESS_CONTROLS.value not in os.environ.get(FEATURES_ENV_VAR, ""):
-        return False
-    try:
-        if not resolve_feature_flags().enabled(Feature.HARNESS_CONTROLS):
-            return False
-    except ValueError:
-        return False  # an unreadable OMNIGENT_FEATURES leaves the controls off
+    # On by default: only a value naming the feature can turn it off, so skip the resolve.
+    if Feature.HARNESS_CONTROLS.value in os.environ.get(FEATURES_ENV_VAR, ""):
+        try:
+            if not resolve_feature_flags().enabled(Feature.HARNESS_CONTROLS):
+                return False
+        except ValueError:
+            return False  # an unreadable value naming the feature leaves the controls off
     return not any(
         labels is not None and labels.get(HARNESS_CONTROLS_LABEL_KEY) == "off"
         for labels in label_maps
