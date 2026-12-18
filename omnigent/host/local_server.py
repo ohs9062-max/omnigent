@@ -636,7 +636,9 @@ def _local_server_endpoint(url: str) -> str:
     return parsed._replace(netloc=authority).geturl()
 
 
-def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:
+def ensure_local_omnigent_server(
+    *, two_process: bool = False, preferred_port: int | None = None
+) -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
     Reuses a healthy server recorded in the pidfile; otherwise spawns a
@@ -650,6 +652,11 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     on demand by the connect daemon and authenticate as token-bound
     loopback runners, matching the deployed server posture.
 
+    :param two_process: Supervise one child for each plane.
+    :param preferred_port: Port to bind when spawning, if free, e.g. ``46587``;
+        ``None`` prefers the default ``6767``.
+        :func:`reload_local_omnigent_server` passes the previous server's port
+        so the host daemon and runners reconnect to the same URL.
     :returns: A :class:`LocalServerStartup` carrying the server URL and
         whether this call spawned it (``spawned=True``) or reused an
         already-running one (``spawned=False``). A config-drift respawn
@@ -707,7 +714,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     # same URL as a manual `omnigent server` (and reuse via the pidfile
     # keeps them from ever both running); fall back to a free port if
     # taken.
-    port = pick_local_port()
+    port = pick_local_port() if preferred_port is None else pick_local_port(preferred_port)
     retried = False
     while True:
         spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
@@ -761,6 +768,29 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
             )
         retried = True
         port = _find_free_local_port()
+
+
+def reload_local_omnigent_server(*, two_process: bool = False) -> tuple[int, LocalServerStartup]:
+    """Restart only the background local server, on the port it already used.
+
+    The local host daemon and its session runners stay up: they reconnect to
+    the same loopback URL once the new server is healthy, so live sessions
+    survive. A newly installed package takes effect for server code only;
+    runner and harness code keep the version the host daemon loaded.
+
+    :param two_process: Supervise one child for each plane, e.g. ``False``.
+    :returns: ``(previous_port, startup)`` where *startup* describes the new
+        server.
+    :raises click.ClickException: If no background server is recorded, or the
+        new server fails to start.
+    """
+    existing = _read_local_server_pid_file()
+    if existing is None or not _pid_alive(existing[0]):
+        raise click.ClickException("No background server is running; nothing to reload.")
+    _pid, previous_port = existing
+    stop_local_omnigent_server()
+    startup = ensure_local_omnigent_server(two_process=two_process, preferred_port=previous_port)
+    return previous_port, startup
 
 
 @dataclass(frozen=True)

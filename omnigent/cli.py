@@ -5676,6 +5676,38 @@ def server_stop(force: bool) -> None:
         click.echo("No background server is running.")
 
 
+@server.command("reload")
+@click.option(
+    "--two-process",
+    is_flag=True,
+    help="Supervise one child for each plane in the restarted server.",
+)
+def server_reload(two_process: bool) -> None:
+    """Restart only the background server, keeping live sessions.
+
+    Stops the server recorded in ``~/.omnigent/local_server.pid`` and starts
+    a fresh one on the same port. The local host daemon and session runners
+    are not stopped; they reconnect to the new server. Use it after
+    installing a new version: server code is updated at once, while runner
+    and harness code change only after ``omnigent stop`` and ``start``.
+
+    :param two_process: Supervise one child for each plane.
+    :returns: None.
+    """
+    from omnigent.host.local_server import reload_local_omnigent_server
+
+    previous_port, startup = reload_local_omnigent_server(two_process=two_process)
+    click.echo(f"Reloaded background server at {startup.url}")
+    if not startup.url.endswith(f":{previous_port}"):
+        click.echo(
+            f"Warning: port {previous_port} was taken, so the server moved; "
+            "running sessions cannot reconnect to it.",
+            err=True,
+        )
+    if startup.log_path is not None:
+        click.echo(f"  log: {_display_path(startup.log_path)}")
+
+
 @server.command("status")
 @click.option("--json", "json_output", is_flag=True, help="Emit JSON.")
 def server_status(json_output: bool) -> None:

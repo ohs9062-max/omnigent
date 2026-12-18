@@ -2481,3 +2481,92 @@ def test_runtime_module_subprocesses_use_safe_import_paths() -> None:
                         options.append(option.value)
     assert launches > 0
     assert violations == []
+
+
+def test_reload_local_omnigent_server_respawns_on_the_previous_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reload stops only the recorded server and asks for its old port back.
+
+    The host daemon and runners reconnect to a fixed loopback URL, so a
+    reload that landed on another port would strand every live session.
+    """
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text(f"{os.getpid()}\n46587\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    events: list[object] = []
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: events.append("stop"))
+
+    def _ensure(
+        *, two_process: bool, preferred_port: int | None
+    ) -> local_server.LocalServerStartup:
+        events.append(("ensure", two_process, preferred_port))
+        return local_server.LocalServerStartup(
+            url="http://127.0.0.1:46587", spawned=True, log_path=None
+        )
+
+    monkeypatch.setattr(local_server, "ensure_local_omnigent_server", _ensure)
+
+    previous_port, startup = local_server.reload_local_omnigent_server()
+
+    assert previous_port == 46587
+    assert startup.url == "http://127.0.0.1:46587"
+    assert events == ["stop", ("ensure", False, 46587)]
+
+
+def test_reload_local_omnigent_server_refuses_without_a_running_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """With no live recorded server, reload fails instead of starting one."""
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "absent.pid")
+    monkeypatch.setattr(
+        local_server, "stop_local_omnigent_server", lambda: pytest.fail("must not stop")
+    )
+
+    with pytest.raises(click.ClickException, match="nothing to reload"):
+        local_server.reload_local_omnigent_server()
+
+
+def test_ensure_local_omnigent_server_spawns_on_the_preferred_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``preferred_port`` replaces the default 6767 in the bind probe."""
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
+    monkeypatch.setattr(
+        local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
+    )
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
+    probed: list[int] = []
+    monkeypatch.setattr(
+        local_server,
+        "pick_local_port",
+        lambda preferred=6767: probed.append(preferred) or preferred,
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+
+    class _Proc:
+        pid = 9200
+
+        def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+            pass
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(local_server.subprocess, "Popen", _Proc)
+    monkeypatch.setattr(
+        local_server,
+        "_wait_for_local_omnigent_server",
+        lambda base_url, proc, log_path, timeout=45.0: None,
+    )
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 9200)
+
+    result = local_server.ensure_local_omnigent_server(preferred_port=46587)
+
+    assert probed == [46587]
+    assert result.url == "http://127.0.0.1:46587"
+    assert (tmp_path / "local_server.pid").read_text().split() == ["9200", "46587"]
