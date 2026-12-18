@@ -70,6 +70,18 @@ async def test_flag_off_stamps_nothing(db_uri: str, monkeypatch: pytest.MonkeyPa
     assert HARNESS_CONTROLS_ENV_VAR not in await _launch_env(body)
 
 
+async def test_legacy_server_and_unknown_init_field_leave_controls_off(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=_AGENT_ID)
+    body = build_runner_session_init_payload(session, server_version="legacy")
+    _envelope(body)["future_runner_field"] = {"unknown": True}
+    assert "harness_controls" not in _envelope(body)
+    assert HARNESS_CONTROLS_ENV_VAR not in await _launch_env(body)
+
+
 async def test_flag_on_stamps_the_launch_env_of_root_and_child(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
