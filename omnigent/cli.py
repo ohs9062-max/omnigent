@@ -5723,12 +5723,15 @@ def server_status(json_output: bool) -> None:
     info = local_server_status()
     daemon_attached = _find_daemon_record(_LOCAL_DAEMON_MARKER) is not None
     sessions: int | None = None
+    running: int | None = None
     if info.running and info.url is not None:
         # Session count crosses the HTTP boundary; a transient failure
         # shouldn't break `status`, so leave the count unknown instead.
         with contextlib.suppress(click.ClickException):
             pages = _fetch_session_pages(base_url=info.url, connected_only=True)
-            sessions = len(pages.sessions)
+            if pages.error is None:
+                sessions = len(pages.sessions)
+                running = sum(1 for row in pages.sessions if row.get("status") == "running")
     if json_output:
         click.echo(
             json.dumps(
@@ -5739,6 +5742,7 @@ def server_status(json_output: bool) -> None:
                     "url": info.url,
                     "log_path": str(info.log_path) if info.log_path else None,
                     "live_sessions": sessions,
+                    "running_sessions": running,
                     "daemon_attached": daemon_attached,
                 },
                 indent=2,

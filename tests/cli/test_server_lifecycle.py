@@ -541,8 +541,40 @@ def test_server_status_json(monkeypatch: pytest.MonkeyPatch) -> None:
         "url": "http://127.0.0.1:8123",
         "log_path": "/tmp/.omnigent/logs/server/server-ab12.log",
         "live_sessions": 0,
+        "running_sessions": 0,
         "daemon_attached": False,
     }
+
+
+def test_server_status_json_counts_running_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``running_sessions`` counts mid-turn sessions; a failed fetch is unknown, not 0.
+
+    The local deploy script waits on this count before a full restart, so an
+    unreachable session list must never read as "nothing running".
+    """
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_status",
+        lambda: LocalServerInfo(
+            running=True, pid=4321, port=8123, url="http://127.0.0.1:8123", log_path=None
+        ),
+    )
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda target: None)
+    rows = [{"status": "running"}, {"status": "idle"}, {"status": "running"}]
+    monkeypatch.setattr(
+        "omnigent.cli._fetch_session_pages",
+        lambda **kwargs: _SessionPagesResult(sessions=rows, error=None),
+    )
+
+    payload = json.loads(CliRunner().invoke(cli, ["server", "status", "--json"]).output)
+    assert (payload["live_sessions"], payload["running_sessions"]) == (3, 2)
+
+    monkeypatch.setattr(
+        "omnigent.cli._fetch_session_pages",
+        lambda **kwargs: _SessionPagesResult(sessions=[], error="boom"),
+    )
+
+    payload = json.loads(CliRunner().invoke(cli, ["server", "status", "--json"]).output)
+    assert (payload["live_sessions"], payload["running_sessions"]) == (None, None)
 
 
 def test_server_status_text_reports_log_path(monkeypatch: pytest.MonkeyPatch) -> None:
