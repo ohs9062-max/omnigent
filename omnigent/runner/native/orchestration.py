@@ -1428,9 +1428,38 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
     return role_relaunch_args(harness, labels, launch_args)
 
 
-# A worker's compaction point under harness controls: replaying a 76-call Codex worker
-# that grew to 193k tokens, compacting at 80k cut its cached input by about half.
-WORKER_AUTO_COMPACT_WINDOW = 80_000
+# Working room a worker gets above its own starting context before it compacts. Replaying
+# 17 Codex and 72 Claude sessions, 60k kept input within ~5% of the cheapest room while
+# compacting once per 25-50 calls instead of every 4-16.
+WORKER_COMPACT_ROOM = 60_000
+# A worker's first-call context with no project instructions, measured per CLI on this host.
+_WORKER_BASE_CONTEXT = {"codex": 17_500, "claude": 60_000}
+# Instruction files each CLI loads from the workspace up to the repository root.
+_WORKER_INSTRUCTION_FILES = {
+    "codex": ("AGENTS.md", "AGENTS.override.md"),
+    "claude": ("CLAUDE.md", "CLAUDE.local.md"),
+}
+# Claude Code ignores a smaller window; Codex reads at most 32 KiB of project docs.
+_CLAUDE_MIN_COMPACT_WINDOW = 100_000
+_CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024
+
+
+def _workspace_instruction_tokens(workspace: str | os.PathLike[str] | None, cli: str) -> int:
+    """Rough token count of the instruction files *cli* loads for *workspace* (3 bytes a token)."""
+    if not workspace:
+        return 0
+    total = 0
+    directory = Path(workspace)
+    for _ in range(8):
+        for name in _WORKER_INSTRUCTION_FILES[cli]:
+            with contextlib.suppress(OSError):
+                total += (directory / name).stat().st_size
+        if (directory / ".git").exists() or directory.parent == directory:
+            break
+        directory = directory.parent
+    if cli == "codex":
+        total = min(total, _CODEX_PROJECT_DOC_MAX_BYTES)
+    return total // 3
 
 
 def _worker_auto_compact_window(
@@ -1438,16 +1467,21 @@ def _worker_auto_compact_window(
     session_init: RunnerSessionInitEnvelope | None,
     *,
     disabled: bool,
+    cli: str,
+    workspace: str | os.PathLike[str] | None,
 ) -> int | None:
-    """*window*, or the worker default for a child the server stamped with harness controls.
+    """*window*, or this worker's own compaction point under harness controls.
 
-    An explicit window or an explicit "off" wins; roots and unstamped sessions are unchanged.
+    The point is the session's estimated starting context plus :data:`WORKER_COMPACT_ROOM`.
+    An explicit window or "off" wins; roots and unstamped sessions are unchanged.
     """
     if window is not None or disabled or session_init is None:
         return window
-    if session_init.harness_controls and session_init.snapshot.parent_session_id:
-        return WORKER_AUTO_COMPACT_WINDOW
-    return None
+    if not (session_init.harness_controls and session_init.snapshot.parent_session_id):
+        return None
+    base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
+    point = base + WORKER_COMPACT_ROOM
+    return max(point, _CLAUDE_MIN_COMPACT_WINDOW) if cli == "claude" else point
 
 
 async def _kiro_native_launch_config(
@@ -1751,6 +1785,8 @@ async def _codex_native_launch_config(
         ),
         session_init,
         disabled=auto_compact_disabled,
+        cli="codex",
+        workspace=_codex_session_workspace(session_workspace),
     )
     # The configured wrapper's args precede the generated overrides, so an explicit limit
     # there wins.
@@ -10936,6 +10972,8 @@ async def _auto_create_claude_terminal(
         ),
         session_init,
         disabled=auto_compact_disabled,
+        cli="claude",
+        workspace=workspace,
     )
     startup_instructions = await _native_startup_instructions(
         agent_spec,

@@ -801,31 +801,65 @@ async def test_rate_limit_past_the_wait_is_named(
     assert sum(delays) <= _orchestration._LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
 
 
+def _worker_envelope(stamped: bool | None, parent: str | None):
+    from omnigent.runner.session_init_protocol import (
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    return RunnerSessionInitEnvelope.model_construct(
+        snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1, parent_session_id=parent),
+        harness_controls=stamped,
+    )
+
+
 @pytest.mark.parametrize(
     ("window", "disabled", "stamped", "parent", "expected"),
     [
-        (None, False, True, "conv_root", 80_000),  # stamped worker gets the default
-        (None, False, True, None, None),  # a root keeps the Codex default
+        (None, False, True, "conv_root", 77_500),  # stamped worker: its base + the room
+        (None, False, True, None, None),  # a root keeps the CLI default
         (None, False, False, "conv_root", None),  # controls off: unchanged
         (None, False, None, "conv_root", None),  # older server: unchanged
         (250_000, False, True, "conv_root", 250_000),  # an explicit window wins
         (None, True, True, "conv_root", None),  # an explicit "off" wins
     ],
 )
-def test_worker_auto_compact_window(window, disabled, stamped, parent, expected) -> None:
-    from omnigent.runner.native.orchestration import (
-        WORKER_AUTO_COMPACT_WINDOW,
-        _worker_auto_compact_window,
+def test_worker_auto_compact_window(tmp_path, window, disabled, stamped, parent, expected) -> None:
+    from omnigent.runner.native.orchestration import _worker_auto_compact_window
+
+    envelope = _worker_envelope(stamped, parent)
+    got = _worker_auto_compact_window(
+        window, envelope, disabled=disabled, cli="codex", workspace=tmp_path
     )
-    from omnigent.runner.session_init_protocol import (
-        RunnerSessionInitEnvelope,
-        RunnerSessionInitSnapshot,
+    assert got == expected
+    assert (
+        _worker_auto_compact_window(window, None, disabled=disabled, cli="codex", workspace=None)
+        == window
     )
 
-    assert WORKER_AUTO_COMPACT_WINDOW == 80_000
-    envelope = RunnerSessionInitEnvelope.model_construct(
-        snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1, parent_session_id=parent),
-        harness_controls=stamped,
+
+def test_worker_window_grows_with_the_sessions_own_instructions(tmp_path) -> None:
+    from omnigent.runner.native.orchestration import (
+        WORKER_COMPACT_ROOM,
+        _worker_auto_compact_window,
     )
-    assert _worker_auto_compact_window(window, envelope, disabled=disabled) == expected
-    assert _worker_auto_compact_window(window, None, disabled=disabled) == window
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("x" * 30_000)
+    (repo / "CLAUDE.md").write_text("y" * 90_000)
+    (tmp_path / "AGENTS.md").write_text("outside the repository is not loaded" * 1000)
+    sub = repo / "pkg"
+    sub.mkdir()
+    envelope = _worker_envelope(True, "conv_root")
+    codex = _worker_auto_compact_window(None, envelope, disabled=False, cli="codex", workspace=sub)
+    claude = _worker_auto_compact_window(
+        None, envelope, disabled=False, cli="claude", workspace=sub
+    )
+    assert codex == 17_500 + 10_000 + WORKER_COMPACT_ROOM
+    assert claude == 60_000 + 30_000 + WORKER_COMPACT_ROOM
+    # Claude Code ignores windows under 100k, so a small Claude worker still gets 100k+.
+    bare = _worker_auto_compact_window(
+        None, envelope, disabled=False, cli="claude", workspace=tmp_path / "none"
+    )
+    assert bare == max(60_000 + WORKER_COMPACT_ROOM, 100_000)
