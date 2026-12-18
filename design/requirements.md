@@ -11,7 +11,7 @@
 | 항목 | 값 |
 |---|---|
 | 개발 저장소 | 이 저장소 로컬 `main` |
-| 실제 실행 중인 설치본 | `omni`/`omnigent` uv tool, 0.26.0.dev0, 커밋 `9695f6f` (GitHub 원본 기준 설치, 로컬 저장소와 다름) |
+| 실제 실행 중인 설치본 | 운영 `omni`: `dev/omni_local_deploy.sh` 릴리스 `e4d3ff1567`(`~/.local/share/omnigent-releases/`), 서버 환경에 `OMNIGENT_FEATURES` 없음 → `harness_controls` 꺼짐. 개발 `omni-dev`: 0.27.0.dev0(HD-17 포함·`worker_routing` 미포함), `harness_controls` 켜짐. 2026-12-18 확인 |
 | 요구 원문 | `요구사항.md` 1~239행 (A~M 174개) |
 | O 충족 조사 | `요구사항.md` 240~512행, `design/analysis/Omnigent-조사보고서.md` |
 | TH 재사용 조사 | `요구사항.md` 513행~ |
@@ -353,3 +353,8 @@ O 설치본에서 코드로 확인된 통제 공백이다. 근거는 `design/ana
 | HK-15 | 자식 알림마다 부모 모델 턴이 열림. 이미 수거한 뒤의 빈 inbox 턴, 닫힌 자식의 승인 해소 알림 턴(실데이터 2건) 발생 | I12 I09 K08 | E06 | P1-15 | 부분 해결: 빈 inbox면 wake 예약 안 함, 닫힌 자식 승인 해소 알림 차단. 남은 창: 예약 후 POST 전 수거 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-16 | 워커 실행 시간, 재시도 이력, 턴별 비용 이력, 세션별 산출물 목록이 기록되지 않음. 부모 세션은 토큰 수 없이 비용만 남음(실데이터) | I03 I04 K02 G04 | E11 | P0-7 | 부분 해결: dispatch_result에 실행 시간·토큰·비용. 미해결: 재시도 횟수, 턴별 비용, 산출물 목록, 위임 시 권한 모드 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
 | HK-17 | spawn 시 자식 permission_mode를 지정하지 않으면 기본값(`ask-for-approval`)이 적용됨. 실데이터에서 자식이 승인 대기 중 보관되고 보고서를 만들지 못함 | B04 E11 | A05 | P1-12 | 부분 해결: Claude↔Codex 교차 하네스도 같은 개념의 모드 상속(넓히지 않음). 미해결: 부모가 default·plan·read-only·skip 모드면 기본값 유지 (2026-12-17, `design/designs/subagent-records-and-delivery.md`) |
+| HK-18 | 코디네이터(루트) 세션에 압축 상한이 없음. 워커 창(HD-16)은 자식에만 적용되고 루트는 CLI 기본값이라 1M 문맥 모델에서 사실상 압축이 일어나지 않음. 2026-12-14~18 실측: 코디네이터 11개 세션 캐시 읽기 2.08억(Claude 전체의 78%), 압축 0회, 최대 문맥 67만(순정)·30.7만(관리) | I11 I16~I19 | E02 E09 | P0-8 | 미해결 |
+| HK-19 | 원문 블록(`runner/tool_dispatch.py` `_with_original_request`)은 코드상 관문 없이 적용되지만 실제 자식에 도달하지 않음. 운영 자식 18개·개발 자식 5개 모두 `verbatim]` 블록 0건(2026-12-17~18). 네이티브 spawn 경로 우회 추정, 원인 미확인 | A07 A08 | C01 | P0-2 | 미해결 |
+| HK-20 | 같은 버전 문서 재주입 억제(HD-09)의 구현이 없음. 코디네이터 파일 읽기는 대부분 Bash(`cat`·`sed`)로 이뤄져(실측 Read 도구 6회 대 Bash 문서 언급 수백 회) Read 도구 기준 기록으로는 잡히지 않음 | D04 D06 I10 | E04 | P1-14 | 미해결 |
+| HK-21 | 운영 `omni`에서 `harness_controls`가 꺼져 있어 P0 통제·워커 압축(HD-16)이 운영 세션에 발동하지 않음. 운영 DB에 Stop 관문 라벨 0건, 저널 plan·status 0건(dispatch 16·dispatch_result 17만 기록) | C11 C12 | B01 | P0-1 | 미해결(운영 활성화는 승인 필요) |
+| HK-22 | `AGENTS.md` 5장에 깨진 중복 블록(130~141행: 잘린 문장, 코디네이터 정의 2회)이 있고 매 호출 시스템 문맥(CLAUDE.md 심볼릭 링크)으로 실림 | — | — | — | 미해결(사용자 문서) |
