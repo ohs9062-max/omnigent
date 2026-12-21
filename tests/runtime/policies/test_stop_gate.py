@@ -86,6 +86,7 @@ def test_pending_step_listed(conversation_store, on) -> None:  # type: ignore[no
     conv = conversation_store.create_conversation()
     _plan(conversation_store, conv.id)
     (reason,) = evaluate_stop_gate(conversation_store, conv)
+    assert "needs_input" in reason and "if tools are permitted" in reason
     assert "Build (pending)" in reason and "Verify (pending)" in reason
 
 
@@ -130,11 +131,9 @@ def test_cap_then_unresolved_label_then_clean_pass_removes_it(conversation_store
     _plan(conversation_store, conv.id)
     first = evaluate_stop_gate(conversation_store, conv)
     assert first and _labels(conversation_store, conv.id)[STOP_GATE_LABEL].endswith(":1")
-    assert evaluate_stop_gate(conversation_store, conv) == first
-    assert _labels(conversation_store, conv.id)[STOP_GATE_LABEL].endswith(":2")
-    assert evaluate_stop_gate(conversation_store, conv) == []  # third stop passes
+    assert evaluate_stop_gate(conversation_store, conv) == []  # initial plus one correction
     labels = _labels(conversation_store, conv.id)
-    assert labels[STOP_GATE_LABEL].endswith(":2")
+    assert labels[STOP_GATE_LABEL].endswith(":1")
     assert evaluate_stop_gate(conversation_store, conv) == []
     assert labels[COMPLETION_LABEL].startswith("unresolved: plan steps not done")
     _status(conversation_store, conv.id, "build", "done")
@@ -284,3 +283,148 @@ def test_hook_flag_off_makes_no_server_request(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(claude_hook, "_stop_gate_reason", lambda d: calls.append(d) or "x")
     assert claude_hook.stop_gate_output(tmp_path, {"hook_event_name": "Stop"}) is None
     assert calls == []
+
+
+def test_dispatch_is_scoped_to_run_and_survives_replanning(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    parent = conversation_store.create_conversation()
+    journal = open_store(conversation_store)
+    _dispatch(conversation_store, parent.id, "prior")
+    assert journal is not None
+    plan = {"name": "new", "steps": [{"id": "build", "name": "Build"}]}
+    journal.append(parent.id, "plan", plan, workflow_id="b" * 32, idempotency_key="new")
+    _status(conversation_store, parent.id, "build", "done")
+    assert evaluate_stop_gate(conversation_store, parent) == []
+    _dispatch(conversation_store, parent.id, "current")
+    journal.append(parent.id, "plan", plan, idempotency_key="replan")
+    (reason,) = evaluate_stop_gate(conversation_store, parent)
+    assert "no verification step" in reason
+
+
+@pytest.mark.parametrize("step_id", ["verify", "verification", "unverified"])
+def test_explicit_verification_id_with_localized_name(  # type: ignore[no-untyped-def]
+    conversation_store, on, step_id: str
+) -> None:
+    parent = conversation_store.create_conversation()
+    journal = open_store(conversation_store)
+    plan = {"name": "W9", "steps": [{"id": step_id, "name": "결과를 코드와 대조"}]}
+    journal.append(parent.id, "plan", plan, idempotency_key="plan")
+    _dispatch(conversation_store, parent.id, "child")
+    assert any("pending" in reason for reason in evaluate_stop_gate(conversation_store, parent))
+    _status(conversation_store, parent.id, step_id, "done")
+    reasons = evaluate_stop_gate(conversation_store, parent)
+    if step_id == "unverified":
+        assert len(reasons) == 1 and "no verification step" in reasons[0]
+    else:
+        assert not reasons
+
+
+def test_completed_verification_cannot_cover_a_later_dispatch(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    parent = conversation_store.create_conversation()
+    _plan(conversation_store, parent.id)
+    _dispatch(conversation_store, parent.id, "first")
+    _status(conversation_store, parent.id, "build", "done")
+    _status(conversation_store, parent.id, "verify", "done")
+    assert not evaluate_stop_gate(conversation_store, parent)
+    _dispatch(conversation_store, parent.id, "second")
+    (reason,) = evaluate_stop_gate(conversation_store, parent)
+    assert "verify the latest delegation" in reason
+    journal = open_store(conversation_store)
+    assert journal is not None
+    journal.append(
+        parent.id,
+        "status",
+        {"status": "done", "text": "checked the second output"},
+        idempotency_key="verify-second",
+        step="verify",
+    )
+    assert not evaluate_stop_gate(conversation_store, parent)
+
+
+def test_required_input_yields_without_completing_dependent_steps(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    conv = conversation_store.create_conversation()
+    journal = open_store(conversation_store)
+    assert journal is not None
+    plan = {
+        "name": "release",
+        "steps": [
+            {"id": "approval", "name": "Approval"},
+            {"id": "release", "name": "Release", "depends_on": ["approval"]},
+            {"id": "verify", "name": "Verify", "depends_on": ["release"]},
+        ],
+    }
+    journal.append(conv.id, "plan", plan, idempotency_key="plan")
+    assert evaluate_stop_gate(conversation_store, conv)
+    _status(conversation_store, conv.id, "approval", "needs_input")
+    assert not evaluate_stop_gate(conversation_store, conv)
+    labels = _labels(conversation_store, conv.id)
+    assert STOP_GATE_LABEL not in labels
+    assert labels[COMPLETION_LABEL].startswith("unresolved:")
+    _status(conversation_store, conv.id, "approval", "done")
+    assert evaluate_stop_gate(conversation_store, conv)
+    assert COMPLETION_LABEL not in _labels(conversation_store, conv.id)
+    _status(conversation_store, conv.id, "release", "done")
+    _status(conversation_store, conv.id, "verify", "done")
+    assert not evaluate_stop_gate(conversation_store, conv)
+    assert not _labels(conversation_store, conv.id)
+
+
+@pytest.mark.parametrize("other", ["pending", "started", "failed"])
+def test_required_input_does_not_hide_independent_work(conversation_store, on, other: str) -> None:  # type: ignore[no-untyped-def]
+    conv = conversation_store.create_conversation()
+    _plan(conversation_store, conv.id)
+    _status(conversation_store, conv.id, "build", "needs_input")
+    if other != "pending":
+        _status(conversation_store, conv.id, "verify", other)
+    assert evaluate_stop_gate(conversation_store, conv)
+
+
+def test_new_dispatch_with_same_reason_gets_its_own_correction(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    parent = conversation_store.create_conversation()
+    for child in ("first", "next"):
+        _dispatch(conversation_store, parent.id, child)
+        assert evaluate_stop_gate(conversation_store, parent)
+        assert COMPLETION_LABEL not in _labels(conversation_store, parent.id)
+        assert not evaluate_stop_gate(conversation_store, parent)
+        assert _labels(conversation_store, parent.id)[COMPLETION_LABEL].startswith("unresolved:")
+
+
+@pytest.mark.asyncio
+async def test_late_result_requires_verification_after_delivery(
+    conversation_store: SqlAlchemyConversationStore, on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from omnigent.server.subagent_activity import record_subagent_activity
+
+    monkeypatch.setattr("omnigent.server.subagent_activity.session_stream.publish", Mock())
+    store = conversation_store
+    parent = store.create_conversation()
+    _plan(store, parent.id)
+    slow, fast = [
+        store.create_conversation(parent_conversation_id=parent.id, title=title)
+        for title in ("slow", "fast")
+    ]
+    for child in (slow, fast):
+        await record_subagent_activity(child.id, "delegated", store)
+    await record_subagent_activity(
+        fast.id, "returned", store, status="completed", turn_id="result"
+    )
+    _status(store, parent.id, "build", "done")
+    _status(store, parent.id, "verify", "done")
+    await record_subagent_activity(
+        slow.id, "returned", store, status="completed", turn_id="result"
+    )
+    assert any("verify the latest" in r for r in evaluate_stop_gate(store, parent))
+    journal = open_store(store)
+    assert journal is not None
+    journal.append(
+        parent.id,
+        "status",
+        {"status": "done", "text": "checked both results"},
+        step="verify",
+        idempotency_key="both",
+    )
+    await record_subagent_activity(
+        slow.id, "returned", store, status="completed", turn_id="result"
+    )
+    assert not evaluate_stop_gate(store, parent)

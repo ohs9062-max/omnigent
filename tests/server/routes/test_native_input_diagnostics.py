@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE
 from omnigent.debug_logging import record_to_row
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.runtime import pending_inputs, session_stream
@@ -361,7 +362,14 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
     db_uri: str, caplog: pytest.LogCaptureFixture, interrupted: bool
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    # Legacy positional settlement remains available outside managed roots.
+    conv = store.create_conversation(
+        title="Test",
+        labels={
+            "omnigent.wrapper": CLAUDE_NATIVE_WRAPPER_VALUE,
+            "omnigent.harness_controls": "off",
+        },
+    )
     first = pending_inputs.record(
         conv.id,
         [{"type": "input_text", "text": "original"}],
@@ -642,3 +650,49 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
     clock[0] += 1
     _record_native_input_lifecycle("conv", heartbeat)
     assert live_ids() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapper", [CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE])
+async def test_root_direct_input_cannot_take_pending_web_text_or_files(
+    db_uri: str, wrapper: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": wrapper})
+    original = [
+        {"type": "input_file", "file_id": "file_web", "filename": "web.txt"},
+        {"type": "input_text", "text": "[System: literal]  Keep  this\n    indentation."},
+    ]
+    queued = pending_inputs.record(
+        conv.id, original, stable_id="a" * 32, background_titles_enabled=False
+    )
+
+    async def mirror(text: str, source: str) -> str:
+        return await _persist_external_conversation_item(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "source_id": source,
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                },
+            ),
+            store,
+        )
+
+    direct = await mirror("No deployment", "native:direct")
+    assert [p["pending_id"] for p in pending_inputs.snapshot_for(conv.id)] == [queued]
+    echo = await mirror("[System: literal] Keep this indentation.", "native:web")
+    assert await mirror("[System: literal] Keep this indentation.", "native:web") == echo
+    assert not pending_inputs.snapshot_for(conv.id)
+    first, second = store.list_items(conv.id).data
+    assert first.id == direct and second.id == echo and direct != echo
+    assert isinstance(first.data, MessageData) and isinstance(second.data, MessageData)
+    assert first.data.content == [{"type": "input_text", "text": "No deployment"}]
+    assert second.data.content == original
+    assert second.data.user_authored

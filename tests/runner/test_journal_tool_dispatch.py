@@ -286,12 +286,13 @@ async def test_a_write_retries_a_dropped_tunnel_with_the_same_key(monkeypatch) -
         result = await _run(
             client,
             "sys_journal_write_note",
-            {"body": "hello"},
+            {"body": "D59  원문\n  E-72 발주 보류"},
             call_id="toolu_01",
             publish_event=lambda _session, event: published.append(event),
         )
     assert result == {"id": "a" * 32, "position": 0}
     bodies = [json.loads(request.content) for request in requests[1:]]
+    assert all(body["content"]["body"] == "D59  원문\n  E-72 발주 보류" for body in bodies)
     assert [body["idempotency_key"] for body in bodies] == ["tool:toolu_01", "tool:toolu_01"]
     assert all(request.headers[ORCHESTRATION_SOURCE_HEADER] == SESSION for request in requests)
     assert all(
@@ -1196,3 +1197,32 @@ async def test_an_older_server_without_workflows_says_so() -> None:
     assert save["error"] == "sys_workflow_save: this Omnigent server has no saved workflows"
     assert load["error"] == "sys_workflow_load: this Omnigent server has no saved workflows"
     assert listed["error"] == "sys_workflow_list: this Omnigent server has no saved workflows"
+
+
+async def test_goal_reference_survives_plan_dispatch() -> None:
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = json.loads(request.content)["content"]
+        sent.append(content["goal_item_id"])
+        return httpx.Response(
+            200, json={**_ENTRY, "kind": "plan", "content": dict(content, version=1)}
+        )
+
+    async with _client(handler) as client:
+        for goal in ("invalid", "b" * 32):
+            plan: dict[str, object] = {
+                "name": "Triage",
+                "steps": [{"id": "a", "name": "A"}],
+                "goal_item_id": goal,
+            }
+            result = await _run(client, "sys_journal_write_plan", plan)
+            assert ("error" in result) == (goal == "invalid")
+    assert sent == ["b" * 32]
+
+
+def test_new_goal_is_visible_even_with_identical_steps() -> None:
+    previous = {"content": {"goal_item_id": "a" * 32, "steps": []}}
+    current = {"content": {"goal_item_id": "b" * 32, "steps": []}}
+    assert journal_tools._plan_change(current, previous) == "goal item " + "b" * 32
+    assert journal_tools._plan_change(current, current) == "no change"

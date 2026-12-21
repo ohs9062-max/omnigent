@@ -16,7 +16,7 @@ from fastapi import FastAPI
 
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
+from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR, display_log_path
 from omnigent.runner import app as _runner_app
 from omnigent.runner import create_runner_app
 from omnigent.runner import native as _runner_native
@@ -121,8 +121,8 @@ def _no_server_user_requests(
     if request.node.get_closest_marker("server_user_requests") is not None:
         return
 
-    async def _none(*_args: object, **_kwargs: object) -> list[tuple[str, str, str]]:
-        return []
+    async def _none(*_args: object, **_kwargs: object) -> tuple[list[tuple[str, str, str]], bool]:
+        return [], False
 
     monkeypatch.setattr("omnigent.native.request_context.fetch_user_requests", _none)
 
@@ -947,7 +947,7 @@ def pinned_runner_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     log_path = tmp_path / "runner-pinned.log"
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", log_path)
     monkeypatch.setenv(PROCESS_LOG_FILE_ENV_VAR, str(log_path))
-    return log_path
+    return Path(display_log_path(log_path))
 
 
 @pytest.fixture

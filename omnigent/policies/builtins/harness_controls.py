@@ -8,6 +8,7 @@ rule. New P0 rules are added to ``_RULES`` only; each rule receives the whole po
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import posixpath
@@ -23,6 +24,12 @@ from omnigent.policies.builtins.orchestration import (
     _GIT_GLOBAL_VALUE_OPTS,
     _command_index_after_shell_prefixes,
     _shell_statements,
+)
+from omnigent.policies.builtins.safety import (
+    ACP_FS_WRITE_TOOLS,
+    CODEX_NATIVE_WRITE_TOOLS,
+    NATIVE_WRITE_TOOLS,
+    apply_patch_targets,
 )
 from omnigent.runner.identity import HARNESS_CONTROLS_ENV_VAR
 
@@ -280,7 +287,15 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
 # Required documents before long work (P0-4, D04). A session (or the label copied from its
 # root) lists documents. Count successful reads before a plan, spawn, or background call.
 REQUIRED_DOCS_LABEL_KEY = "omnigent.required_docs"
+_DOC_SHELLS = SHELL_TOOLS | {"exec_command"}
 _READ_TOOLS = frozenset({"Read", "read_file", "view", "sys_os_read"})
+_DOC_WRITERS = (
+    NATIVE_WRITE_TOOLS
+    | CODEX_NATIVE_WRITE_TOOLS
+    | ACP_FS_WRITE_TOOLS
+    | {"sys_os_write", "sys_os_edit"}
+)
+DOCUMENT_RESULT_TOOLS = _DOC_SHELLS | _READ_TOOLS | _DOC_WRITERS
 _LONG_WORK_TOOLS = frozenset(
     {
         "sys_session_create",
@@ -299,7 +314,7 @@ _READS_KEPT_SESSIONS = 512
 _session_reads: OrderedDict[str, set[str]] = OrderedDict()
 
 
-def _required_docs(labels: object) -> tuple[str, ...]:
+def required_document_paths(labels: object) -> tuple[str, ...]:
     raw = labels.get(REQUIRED_DOCS_LABEL_KEY) if isinstance(labels, Mapping) else None
     if not isinstance(raw, str):
         return ()
@@ -310,8 +325,8 @@ def _read_paths(name: str, args: _Json) -> list[str]:
     if name in _READ_TOOLS:
         path = args.get("file_path", args.get("path"))
         return [path] if isinstance(path, str) else []
-    command = args.get("command")
-    if name not in SHELL_TOOLS or not isinstance(command, str):
+    command = args.get("cmd" if name == "exec_command" else "command")
+    if name not in _DOC_SHELLS or not isinstance(command, str):
         return []
     # Only count plain reader invocations. Conditional commands, redirects and
     # scripts can succeed without producing any of the requested file contents.
@@ -325,7 +340,8 @@ def _read_paths(name: str, args: _Json) -> list[str]:
         return []
     reader, *paths = argv
     if reader == "sed" and paths[:1] == ["-n"] and len(paths) >= 3:
-        if not re.fullmatch(r"\d+(?:,\d+)?p", paths[1]):
+        # sed numbers lines across files. One range cannot prove a read of each.
+        if len(paths) != 3 or not re.fullmatch(r"\d+(?:,\d+)?p", paths[1]):
             return []
         paths = paths[2:]
     elif reader in {"head", "tail"} and paths[:1] == ["-n"] and len(paths) >= 3:
@@ -342,34 +358,110 @@ def _read_key(conversation_id: str, doc: str) -> str:
     return "required_doc_" + hashlib.sha256(f"{conversation_id}\0{doc}".encode()).hexdigest()
 
 
-def _note_reads(event: _Json, conversation_id: str, docs: tuple[str, ...]) -> _Json | None:
+def _read_evidence(value: object) -> bool:
+    """Accept legacy records and hashes of returned text ranges."""
+    return value is True or (isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value)))
+
+
+def _note_document_result(
+    event: _Json, conversation_id: str, docs: tuple[str, ...]
+) -> _Json | None:
     request = event.get("request_data")
     data = event["data"]
-    if not isinstance(request, dict) or data.get("is_error") or not data.get("result"):
+    if not isinstance(request, dict) or data.get("is_error"):
         return None
     name, args = _tool_call({"data": request})
+    if name not in DOCUMENT_RESULT_TOOLS:
+        return None
     cwd = request.get("cwd")
     cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else ""
-    workdir = args.get("workdir", cwd) if name in SHELL_TOOLS else cwd
+    workdir = args.get("workdir", cwd) if name in _DOC_SHELLS else cwd
     if not isinstance(workdir, str) or (not cwd and workdir):
         return None
-    paths = {
-        posixpath.normpath(posixpath.join(cwd, workdir, path)) for path in _read_paths(name, args)
-    }
-    read = {doc for doc in docs if posixpath.normpath(posixpath.join(cwd, doc)) in paths}
-    if not read:
+    writing = name in _DOC_WRITERS
+    if name in CODEX_NATIVE_WRITE_TOOLS:
+        targets = apply_patch_targets(request.get("arguments"))
+    elif writing:
+        path = args.get("file_path", args.get("path", args.get("notebook_path")))
+        targets = [path] if isinstance(path, str) else []
+    else:
+        targets = _read_paths(name, args)
+    paths = {posixpath.normpath(posixpath.join(cwd, workdir, path)) for path in targets}
+    matched = {doc for doc in docs if posixpath.normpath(posixpath.join(cwd, doc)) in paths}
+    if not matched:
         return None
+    result = data.get("result")
     persisted = event.get("session_state") or {}
-    updates = [
-        {"key": key, "action": "set", "value": True}
-        for doc in sorted(read)
-        if persisted.get(key := _read_key(conversation_id, doc)) is not True
-    ]
-    seen = _session_reads.setdefault(conversation_id, set())
-    _session_reads.move_to_end(conversation_id)
-    seen.update(read)
-    while len(_session_reads) > _READS_KEPT_SESSIONS:
-        _session_reads.popitem(last=False)
+    if isinstance(result, str) and (
+        data.get("result_was_structured") or name.startswith("sys_os_")
+    ):
+        try:
+            result = json.loads(result)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(result, dict):
+            return None
+    if isinstance(result, dict) and (
+        result.get("error")
+        or result.get("success") is False
+        or result.get("unchanged")
+        or result.get("interrupted")
+        or result.get("exit_code", 0) != 0
+    ):
+        return None
+    if writing:
+        seen = _session_reads.get(conversation_id, set())
+        updates = [
+            {"key": _read_key(conversation_id, doc), "action": "set", "value": False}
+            for doc in sorted(matched)
+            if _read_evidence(persisted.get(_read_key(conversation_id, doc))) or doc in seen
+        ]
+        seen.difference_update(matched)
+        return {"result": "ALLOW", "state_updates": updates} if updates else None
+    body = result
+    if isinstance(result, dict):
+        if name in _READ_TOOLS:
+            file = result.get("file", result)
+            if not isinstance(file, dict):
+                return None
+            body = file.get("content", file.get("text", file.get("output")))
+        else:
+            if name == "sys_os_shell" and result.get("exit_code") != 0:
+                return None
+            body = result.get("stdout", result.get("output"))
+    if not isinstance(body, str) or not body.strip():
+        return None
+    contents = dict.fromkeys(matched, body)
+    if len(targets) > 1:
+        # A concatenated stream cannot show which files had nonempty output.
+        command = args.get("cmd" if name == "exec_command" else "command")
+        if not isinstance(command, str) or shlex.split(command)[0] not in {"head", "tail"}:
+            return None
+        sections = re.split(r"(?m)^==> (.*?) <==\r?$", body)
+        if sections[1::2] != targets:
+            return None
+        by_path = {
+            posixpath.normpath(posixpath.join(cwd, workdir, path)): text.strip("\r\n")
+            for path, text in zip(targets, sections[2::2], strict=True)
+            if text.strip()
+        }
+        contents = {
+            doc: by_path[path]
+            for doc in matched
+            if (path := posixpath.normpath(posixpath.join(cwd, doc))) in by_path
+        }
+    updates = []
+    for doc, text in sorted(contents.items()):
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+        key = _read_key(conversation_id, doc)
+        if persisted.get(key) != digest:
+            updates.append({"key": key, "action": "set", "value": digest})
+    if "session_state" not in event:
+        seen = _session_reads.setdefault(conversation_id, set())
+        _session_reads.move_to_end(conversation_id)
+        seen.update(contents)
+        while len(_session_reads) > _READS_KEPT_SESSIONS:
+            _session_reads.popitem(last=False)
     return {"result": "ALLOW", "state_updates": updates} if updates else None
 
 
@@ -380,11 +472,11 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
     conversation_id = context.get("conversation_id")
     if not isinstance(conversation_id, str):
         return None
-    docs = _required_docs(context.get("labels"))
+    docs = required_document_paths(context.get("labels"))
     if not docs:
         return None
     if event["type"] == "tool_result":
-        return _note_reads(event, conversation_id, docs)
+        return _note_document_result(event, conversation_id, docs)
     name, args = _tool_call(event)
     long_work = name in _LONG_WORK_TOOLS or (
         name in SHELL_TOOLS and args.get("run_in_background") is True
@@ -395,15 +487,15 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
     missing = [
         doc
         for doc in docs
-        if doc not in _session_reads.get(conversation_id, ())
-        and persisted.get(_read_key(conversation_id, doc)) is not True
+        if not _read_evidence(persisted.get(_read_key(conversation_id, doc)))
+        and ("session_state" in event or doc not in _session_reads.get(conversation_id, ()))
     ]
     if not missing:
         return None
     return _decision(
         "DENY",
         "Read the required documents before planning, delegating, or starting background work: "
-        f"{', '.join(missing)}. Use the file reader or a direct shell read.",
+        f"{', '.join(missing)}. Read individually or use head/tail with file headers.",
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -317,3 +318,197 @@ async def test_rollover_rechecks_idle_bridge_and_preserves_new_input(tmp_path, m
     assert current.thread_id == ("thread_old" if race else "thread_new")
     assert current.active_turn_id == ("new_input" if race else "recovery")
     assert codex.request.await_count == (1 if race else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "rejected",
+        "interleaved",
+        "late_ack",
+        "timeout",
+        "accepted",
+        "other",
+        "completed",
+        "raced",
+        "stalled",
+    ],
+)
+async def test_rollover_turn_resolution_preserves_newer_input(tmp_path, monkeypatch, outcome):
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state, update_active_turn_id
+    from omnigent.native import context_upkeep
+
+    bridge = CodexNativeBridgeState("conv_x", "sock", "thread_old", str(tmp_path))
+    write_bridge_state(tmp_path, bridge)
+    context_upkeep.write_compact_window(tmp_path, 120_000)
+    monkeypatch.setattr(
+        "omnigent.native.request_context.build_context_state_block",
+        AsyncMock(return_value="request and journal"),
+    )
+    state = fwd._CodexForwarderState(
+        model="test", developer_instructions_known=True, collaboration_mode="default"
+    )
+
+    if outcome == "stalled":
+        monkeypatch.setattr(fwd, "_ROLLOVER_START_TIMEOUT_SECONDS", 0.02)
+    resume = ""
+    needs_read = outcome in {"timeout", "accepted", "other", "completed", "raced", "stalled"}
+
+    async def reply(method, params):
+        nonlocal resume
+        if method == "thread/start":
+            return {"result": {"thread": {"id": "thread_new"}}}
+        if method == "thread/read":
+            assert params == {"threadId": "thread_new", "includeTurns": True}
+            if outcome == "raced":
+                update_active_turn_id(tmp_path, "user_turn")
+            content = [{"type": "text", "text": "new input" if outcome == "other" else resume}]
+            turn = {
+                "id": "recovery",
+                "status": "completed" if outcome == "completed" else "inProgress",
+                "items": [{"type": "userMessage", "content": content}],
+            }
+            thread = {"id": "thread_new", "turns": [] if outcome == "timeout" else [turn]}
+            return {"result": {"thread": thread}}
+        assert method == "turn/start"
+        if outcome in {"interleaved", "late_ack"}:
+            update_active_turn_id(tmp_path, "user_turn")
+        resume = params["input"][0]["text"]
+        if outcome == "stalled":
+            await asyncio.sleep(1)
+            pytest.fail("unbounded wait for turn/start")
+        if needs_read:
+            raise TimeoutError
+        if outcome == "late_ack":
+            return {"result": {"turn": {"id": "stale"}}}
+        raise fwd.CodexAppServerResponseError({"code": -32602, "message": "invalid turn"})
+
+    codex = MagicMock(request=AsyncMock(side_effect=reply))
+    await fwd._recover_failed_compaction(
+        AsyncMock(spec=httpx.AsyncClient),
+        codex,
+        "conv_x",
+        tmp_path,
+        bridge,
+        state,
+        {"turn": {"error": {"codexErrorInfo": "contextWindowExceeded"}}},
+    )
+    current = read_bridge_state(tmp_path)
+    assert current is not None
+    assert current.thread_id == ("thread_old" if outcome == "rejected" else "thread_new")
+    expected = None
+    if outcome in {"interleaved", "late_ack", "raced"}:
+        expected = "user_turn"
+    if outcome in {"accepted", "stalled"}:
+        expected = "recovery"
+    assert current.active_turn_id == expected
+    assert codex.request.await_count == (3 if needs_read else 2)
+    assert sum(call.args[0] == "turn/start" for call in codex.request.await_args_list) == 1
+
+
+@pytest.mark.asyncio
+async def test_stalled_thread_start_preserves_original_bridge(tmp_path, monkeypatch):
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+    from omnigent.native import context_upkeep
+
+    bridge = CodexNativeBridgeState("conv_x", "sock", "thread_old", str(tmp_path))
+    write_bridge_state(tmp_path, bridge)
+    context_upkeep.write_compact_window(tmp_path, 120_000)
+    monkeypatch.setattr(fwd, "_ROLLOVER_START_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(
+        "omnigent.native.request_context.build_context_state_block",
+        AsyncMock(return_value="request and journal"),
+    )
+    state = fwd._CodexForwarderState(
+        model="test", developer_instructions_known=True, collaboration_mode="default"
+    )
+
+    async def stalled(method, params):
+        assert method == "thread/start"
+        await asyncio.sleep(1)
+        pytest.fail("unbounded wait for thread/start")
+
+    codex = MagicMock(request=AsyncMock(side_effect=stalled))
+    await fwd._recover_failed_compaction(
+        AsyncMock(spec=httpx.AsyncClient),
+        codex,
+        "conv_x",
+        tmp_path,
+        bridge,
+        state,
+        {"turn": {"error": {"codexErrorInfo": "contextWindowExceeded"}}},
+    )
+    assert read_bridge_state(tmp_path) == bridge
+    codex.request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_new_input_during_snapshot_does_not_spend_rollover_cooldown(tmp_path, monkeypatch):
+    from omnigent.harnesses.codex_native.bridge import update_active_turn_id
+    from omnigent.native import context_upkeep
+
+    bridge = CodexNativeBridgeState("conv_x", "sock", "thread_old", str(tmp_path))
+    write_bridge_state(tmp_path, bridge)
+    context_upkeep.write_compact_window(tmp_path, 120_000)
+    snapshot = tmp_path / context_upkeep.CONTEXT_STATE_FILE
+    snapshot.write_text("reason=resume\nnewer snapshot")
+
+    async def capture(*args, **kwargs):
+        update_active_turn_id(tmp_path, "user_turn")
+        return "obsolete"
+
+    monkeypatch.setattr("omnigent.native.request_context.build_context_state_block", capture)
+    state = fwd._CodexForwarderState(
+        model="test", developer_instructions_known=True, collaboration_mode="default"
+    )
+    codex = MagicMock(request=AsyncMock())
+    await fwd._recover_failed_compaction(
+        AsyncMock(spec=httpx.AsyncClient),
+        codex,
+        "conv_x",
+        tmp_path,
+        bridge,
+        state,
+        {"turn": {"error": {"codexErrorInfo": "contextWindowExceeded"}}},
+    )
+    codex.request.assert_not_awaited()
+    assert state.last_rollover_at is None
+    assert context_upkeep.take_context_state(tmp_path, "resume") == "newer snapshot"
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_closes_pending_compaction_as_failed(tmp_path):
+    bridge = CodexNativeBridgeState(
+        "conv_x", "sock", "thread_old", str(tmp_path), active_turn_id="t1"
+    )
+    write_bridge_state(tmp_path, bridge)
+    state = fwd._CodexForwarderState(compaction_status_posted="in_progress")
+    client = _RecordingClient()
+    await fwd._handle_event(
+        client,
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        event={
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread_old",
+                "turn": {
+                    "id": "t1",
+                    "status": "failed",
+                    "error": {
+                        "message": "context exhausted",
+                        "codexErrorInfo": "contextWindowExceeded",
+                    },
+                },
+            },
+        },
+        usage_coalescer=AsyncMock(),
+        elicitation_tracker=AsyncMock(),
+        forwarder_state=state,
+    )
+    assert [
+        body["data"]["status"]
+        for _, body in client.posts
+        if body["type"] == "external_compaction_status"
+    ] == ["failed"]

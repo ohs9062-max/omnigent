@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import logging
 import math
 import os
@@ -729,7 +728,7 @@ def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
     """
     if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
         # agy resumes its own parent when a native child cascade completes.
-        return entry.status != "completed"
+        return entry.status in ("failed", "cancelled")
     return not is_codex_native_subagent_wrapper(entry.wrapper_label)
 
 
@@ -1377,7 +1376,8 @@ async def _deliver_subagent_wake_post(
     *,
     created_by: str | None = None,
     stable_id: str | None = None,
-) -> bool:
+    still_needed: Callable[[], bool] | None = None,
+) -> bool | None:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
 
@@ -1398,46 +1398,55 @@ async def _deliver_subagent_wake_post(
         turn, if known.
     :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
         one identity is allocated for this call's retry loop.
-    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
+    :param still_needed: Check the delivery generation and inbox before every actual POST.
+    :returns: ``None`` if obsolete, ``True`` if a 2xx was confirmed, ``False`` if every attempt
         failed (transport error, timeout, or non-2xx response).
     """
     from omnigent.util.http_retry import wait_out_rate_limits
 
     stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
+
+    class ObsoleteWake(Exception):
+        """Inbox drained or delivery superseded while waiting."""
+
+    async def send() -> httpx.Response:
+        if still_needed is not None and not still_needed():
+            raise ObsoleteWake
+        return await server_client.post(
+            f"/v1/sessions/{parent_id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "stable_id": stable_id,
+                    "content": [{"type": "input_text", "text": notice}],
+                },
+                **(
+                    {"created_by": attribution_created_by}
+                    if attribution_created_by is not None
+                    else {}
+                ),
+            },
+            # The server gates this injected wake at the parent's REQUEST
+            # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+            # for up to the deciding policy's ``ask_timeout`` (default one
+            # day). A 30s read budget severed that park after 30s → the
+            # TimeoutError below retried → each retry re-posted the notice
+            # and parked ANOTHER gate → duplicate approval cards, and the
+            # gate never cleanly blocked. Hold the read budget at one day so
+            # this POST waits for the real verdict (one held connection, one
+            # card); fast connect so an unreachable parent runner still
+            # fails out into the bounded retry below.
+            timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+        )
+
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
         try:
             # A 429 comes before the server parks the POST at an ASK gate, so
             # re-sending the same stable_id can't raise a second approval card.
             resp = await wait_out_rate_limits(
-                functools.partial(
-                    server_client.post,
-                    f"/v1/sessions/{parent_id}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "stable_id": stable_id,
-                            "content": [{"type": "input_text", "text": notice}],
-                        },
-                        **(
-                            {"created_by": attribution_created_by}
-                            if attribution_created_by is not None
-                            else {}
-                        ),
-                    },
-                    # The server gates this injected wake at the parent's REQUEST
-                    # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                    # for up to the deciding policy's ``ask_timeout`` (default one
-                    # day). A 30s read budget severed that park after 30s → the
-                    # TimeoutError below retried → each retry re-posted the notice
-                    # and parked ANOTHER gate → duplicate approval cards, and the
-                    # gate never cleanly blocked. Hold the read budget at one day so
-                    # this POST waits for the real verdict (one held connection, one
-                    # card); fast connect so an unreachable parent runner still
-                    # fails out into the bounded retry below.
-                    timeout=_ASK_GATE_DELIVERY_TIMEOUT,
-                ),
+                send,
                 budget_s=_WAKE_POST_RATE_LIMIT_BUDGET_S,
             )
             if resp.status_code == 429:
@@ -1454,6 +1463,8 @@ async def _deliver_subagent_wake_post(
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
             return True
+        except ObsoleteWake:
+            return None
         except (TimeoutError, httpx.HTTPError) as exc:
             if (
                 attribution_created_by is not None
@@ -1544,7 +1555,7 @@ def _subagent_delivery_not_confirmed_response(
 
 
 def _format_subagent_wake_notice(
-    *, agent: str, title: str, status: str, pending: int | None
+    *, agent: str, title: str, status: str, pending: int | None, unconfirmed_idle: bool = False
 ) -> str:
     """
     Build the framework notice that wakes a parent after a child finishes.
@@ -1553,6 +1564,7 @@ def _format_subagent_wake_notice(
     :param title: Child instance title supplied at dispatch, e.g. ``"auth"``.
     :param status: Terminal child status, e.g. ``"completed"``, ``"failed"``,
         or ``"cancelled"``.
+    :param unconfirmed_idle: Flag an idle signal without a confirmed turn end.
     :param pending: Undrained result count, or ``None`` for retry-stable notice text.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: sub-agent
         researcher/auth finished (completed) — 1 result waiting in inbox. Call
@@ -1560,8 +1572,9 @@ def _format_subagent_wake_notice(
     """
     noun = "result" if pending == 1 else "results"
     waiting = noun if pending is None else f"{pending} {noun}"
+    detail = "unconfirmed idle, verify output. " if unconfirmed_idle else ""
     return (
-        f"[System: sub-agent {agent}/{title} finished ({status}) — "
+        f"[System: sub-agent {agent}/{title} finished ({status}) — {detail}"
         f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 

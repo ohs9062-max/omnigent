@@ -422,13 +422,22 @@ async def test_codex_cold_resume_survives_compaction_omitted_screenshot(
     )
 
     # The valid image reference must survive the replay untouched. Codex versions
-    # that reject remote images in tool results replace that URL with a notice.
+    # that reject remote images in messages or tool results replace that URL with a notice.
     outgoing = json.dumps(provider.requests)
     (tmp_path / "provider-requests.json").write_text(outgoing)
     if item_type == "message":
-        assert _VALID_IMAGE_URL in outgoing, (
-            "the replay dropped a valid image URL from the compacted history"
-        )
+        linked = [
+            item
+            for request in provider.requests
+            for item in request.get("input", [])
+            if item.get("role") == "user" and "And a linked image." in json.dumps(item)
+        ]
+        assert linked and all(
+            _VALID_IMAGE_URL in json.dumps(item)
+            or "image content omitted because remote image URLs are not supported"
+            in json.dumps(item)
+            for item in linked
+        ), "the linked user message lost both its image and the unsupported-image notice"
     else:
         assert (
             _VALID_IMAGE_URL in outgoing

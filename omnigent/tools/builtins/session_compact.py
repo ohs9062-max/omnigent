@@ -21,7 +21,9 @@ class SysSessionCompactTool(Tool):
         return (
             "Request context compaction for your own session. The request runs after "
             "your current turn finishes, using the harness's existing /compact support. "
-            "Save any essential working state before calling, then finish your turn. "
+            "Before calling, save changed decisions, evidence and pending work in the Omnigent "
+            "journal (sys_journal_write_note when available). Local memory does not count. "
+            "Reuse existing records, then finish your turn. "
             "A queued response means accepted, not completed. Repeated pending requests "
             "are combined. Call directly, not through sys_call_async. "
             "Other sessions cannot be targeted."

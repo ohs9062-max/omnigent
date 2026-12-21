@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.entities.session_journal import (
+    BLOCKER_INLINE_MAX_CHARS,
     JOURNAL_PAGE_MAX,
     InvalidJournalEntryError,
     JournalAppend,
@@ -43,6 +44,7 @@ from omnigent.entities.session_journal import (
     JournalFullError,
     JournalPage,
     StepNotReadyError,
+    native_progress_hints,
     normalize_description,
     normalize_status,
     normalize_step_id,
@@ -55,6 +57,7 @@ from omnigent.entities.workflow_questions import (
     workflow_elicitation_id,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -86,7 +89,10 @@ from omnigent.server.workflow_telemetry import log_journal_entry
 from omnigent.server.workflows import open_store as open_workflow_store
 from omnigent.server.workflows import require_workflows
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_journal_store import JournalSessionNotFoundError, SessionJournalStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -430,10 +436,30 @@ def _entries_to_responses(
             if response.id == latest.id:
                 response.content = {**response.content, "graph_revision": revision}
                 if include_step_status:
-                    (statuses,) = store.plan_step_statuses([latest])
+                    ((start, statuses),) = store.plan_run_states([latest])
+                    if start is not None:
+                        response.content["run_start_position"] = start
                     response.content["step_status"] = {
                         step: entry.content.get("status") for step, entry in statuses.items()
                     }
+                    progress = {
+                        step: detail if len(detail) <= BLOCKER_INLINE_MAX_CHARS else None
+                        for step, entry in statuses.items()
+                        if entry.content.get("status") == "started"
+                        and isinstance(detail := entry.content.get("text"), str)
+                        and detail
+                    }
+                    if progress:
+                        response.content["step_progress"] = progress
+                    blockers = {
+                        step: entry.content["text"]
+                        for step, entry in statuses.items()
+                        if entry.content.get("status") in ("needs_input", "failed")
+                        and isinstance(entry.content.get("text"), str)
+                        and 0 < len(entry.content["text"]) <= BLOCKER_INLINE_MAX_CHARS
+                    }
+                    if blockers:
+                        response.content["step_blockers"] = blockers
     return responses
 
 
@@ -482,6 +508,7 @@ def create_session_journal_router(
         kind: JournalEntryKind | None = None,
         step: str | None = None,
         include_step_status: bool = False,
+        check_compaction: bool = False,
     ) -> SessionJournalPage:
         """One page of the session's journal by position; requires read access.
 
@@ -491,7 +518,7 @@ def create_session_journal_router(
         """
         user_id = get_user_id(request, auth_provider)
 
-        def _read_page() -> tuple[JournalPage, list[SessionJournalEntry]]:
+        def _read_page() -> tuple[JournalPage, list[SessionJournalEntry], list[str], bool]:
             # One worker hop: the access check, the session row and the page share
             # a pool checkout. A plan's revision is read after that closes.
             with shared_read_scope():
@@ -509,13 +536,44 @@ def create_session_journal_router(
                     )
                 except ValueError as exc:
                     raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-            return page, _entries_to_responses(
-                store, page.entries, include_step_status=include_step_status
+            # Native plans already live in session metadata. Never synthesize journal
+            # entries or treat them as verified work, especially on historical pages.
+            missing = False
+            progress: list[str] = []
+            if (
+                include_step_status
+                and kind == "plan"
+                and not page.entries
+                and not (before or after or step or session.parent_conversation_id)
+                and CREATED_BY_SESSION_LABEL_KEY not in session.labels
+                and SCHEDULED_TASK_RUN_LABEL_KEY not in session.labels
+                and harness_controls_apply(session.labels)
+            ):
+                progress = native_progress_hints(
+                    [
+                        todo["content"]
+                        for todo in session.session_todos
+                        if todo.get("status") == "in_progress"
+                    ]
+                )
+                if check_compaction and not progress:
+                    missing = not store.list_entries(
+                        session.id, kind="note", order="desc", limit=1
+                    ).entries
+            return (
+                page,
+                _entries_to_responses(
+                    store, page.entries, include_step_status=include_step_status
+                ),
+                progress,
+                missing,
             )
 
-        page, data = await asyncio.to_thread(_read_page)
+        page, data, progress, missing = await asyncio.to_thread(_read_page)
         return SessionJournalPage(
             data=data,
+            native_progress=progress or None,
+            checkpoint_missing=missing,
             first_id=data[0].id if data else None,
             last_id=data[-1].id if data else None,
             has_more=page.has_more,
@@ -579,12 +637,38 @@ def create_session_journal_router(
     ) -> SessionJournalEntry:
         """Append an entry written by the session's agent; only its runner calls this."""
         session = await _agent_session(request, session_id)
-        if body.kind == "plan" and set(body.content) - {"description"} != {"name", "steps"}:
+        if body.kind == "plan" and set(body.content) - {"description", "goal_item_id"} != {
+            "name",
+            "steps",
+        }:
             # Only the server can attribute a plan to a saved workflow snapshot.
             raise OmnigentError(
-                "invalid_entry: a plan's content has name and steps, and optionally description",
+                "invalid_entry: a plan's content has name and steps, and optionally "
+                "description or goal_item_id",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if body.kind == "plan" and "goal_item_id" in body.content:
+            from omnigent.native.request_context import real_user_text
+
+            goal = body.content["goal_item_id"]
+            try:
+                canonical = uuid_to_bytes(goal).hex() if isinstance(goal, str) else None
+            except InvalidUuidError:
+                canonical = None
+            item = (
+                await asyncio.to_thread(conversation_store.get_item, session.id, canonical)
+                if canonical and canonical == goal
+                else None
+            )
+            if (
+                item is None
+                or item.type != "message"
+                or real_user_text(item.data.model_dump()) is None
+            ):
+                raise OmnigentError(
+                    "invalid_entry: goal_item_id must reference this session's user message",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         description = body.content.get("description") if body.kind == "plan" else None
         if isinstance(description, str) and description.strip():
             await asyncio.to_thread(_check_proposed_description, conversation_store, description)

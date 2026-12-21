@@ -52,6 +52,7 @@ _CHILD_MARKER = "CODEX_CHILD_DONE_8842"
 _CONTINUATION_MARKER = "PARENT_CONTINUATION_8842"
 _DISPATCH_PROMPT = "Dispatch the worker and wait."
 _TOOLS_PROBE = "MCP tools probe"
+_CHILD_PROMPT = "Produce the completion marker."
 _OMNIGENT_TOOLS = "mcp__omnigent"
 
 
@@ -222,24 +223,31 @@ def test_codex_native_parent_woken_by_independent_child(
                             {
                                 "agent": "worker",
                                 "title": "worker-task",
-                                "args": "Produce the completion marker.",
+                                "args": _CHILD_PROMPT,
                             }
                         ),
                     }
                 ]
             },
             {"text": "Dispatched the worker; waiting for its result."},
-            # Only reachable via the auto-wake continuation turn.
-            {"text": f"{_CONTINUATION_MARKER}: the worker returned {_CHILD_MARKER}"},
         ],
         key=_PARENT_MODEL,
         match=_DISPATCH_PROMPT,
         required_tools=[_OMNIGENT_TOOLS],
     )
+    # Longer matches win. The child also receives the original dispatch
+    # prompt, and the resumed parent carries its dispatch plus the wake.
+    configure_mock_llm(
+        mock_url,
+        [{"text": f"{_CONTINUATION_MARKER}: the worker returned {_CHILD_MARKER}"}],
+        match="[System: sub-agent worker/worker-task finished",
+    )
     configure_mock_llm(
         mock_url,
         [{"text": f"Task complete. {_CHILD_MARKER}"}] * 6,
         key=_CHILD_MODEL,
+        match=_CHILD_PROMPT,
+        required_tools=[_OMNIGENT_TOOLS],
     )
 
     agent_name = upload_agent(client, bundle)

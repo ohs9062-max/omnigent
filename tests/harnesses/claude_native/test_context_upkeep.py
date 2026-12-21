@@ -13,6 +13,7 @@ from omnigent.native import context_upkeep as shared
 
 
 def _context(bridge: Path, tokens: int) -> None:
+    (bridge / "state.json").write_text(json.dumps({"last_hook_event_name": "Stop"}))
     (bridge / "context.json").write_text(
         json.dumps({"context_window_size": 1_000_000, "current_usage": {"input_tokens": tokens}})
     )
@@ -28,7 +29,7 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr("omnigent.native.request_context.build_context_state_block", block)
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge.inject_slash_command",
-        lambda bridge_dir, *, command, timeout_s: typed.append(command),
+        lambda bridge_dir, *, command, timeout_s, rollover_stop: typed.append(command),
     )
     return typed
 
@@ -160,3 +161,31 @@ async def test_failed_clear_discards_snapshot_and_keeps_failure(tmp_path, patche
     )
     assert state.failed_compaction_seq == 7
     assert shared.take_context_state(tmp_path, "clear") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["compaction", "resume", "rollover"])
+async def test_fast_compaction_waits_for_fresh_forwarder_snapshot(
+    tmp_path: Path, patched: list[str], monkeypatch: pytest.MonkeyPatch, prior: str
+) -> None:
+    import asyncio
+    import threading
+
+    from omnigent.harnesses.claude_native import hook
+
+    observed = threading.Event()
+    monkeypatch.setattr(hook, "record_hook_event", lambda *_: observed.set())
+    shared.write_compact_window(tmp_path, 1000)
+    snapshot = tmp_path / shared.CONTEXT_STATE_FILE
+    snapshot.write_text(f"reason={prior}\nstale")
+    task = asyncio.create_task(
+        asyncio.to_thread(hook.record_hook_payload, tmp_path, {"hook_event_name": "PreCompact"})
+    )
+    assert await asyncio.to_thread(observed.wait, 1)
+    assert snapshot.exists() == (prior != "compaction")
+    done, _ = await asyncio.wait([task], timeout=0.08)
+    assert not done, "a stale snapshot must not release the PreCompact hook"
+    await _run(tmp_path, cu.UpkeepState(), pending_compaction_seq=1, last_hook_name="PreCompact")
+    await task
+    assert shared.take_context_state(tmp_path, "compact") not in ("", "stale")
+    assert not shared.take_context_state(tmp_path, "compact")

@@ -77,9 +77,9 @@ class SysJournalReadTool(Tool):
         return (
             "Read a session's journal: its plan versions, step statuses and notes, as compact "
             "lines, oldest first within the page. With no arguments it returns your own "
-            "journal's newest entries; page.next_cursor pages back to older ones. Read it "
-            "first when you resume work, so you don't redo finished steps. kind='plan' "
-            "returns plan entries with their full graphs; step limits the read to one "
+            "journal's newest entries; page.next_cursor pages back to older ones. On resume "
+            "read only gaps in restored state before acting. kind='plan' "
+            "returns full graphs. Add limit=1 for current statuses. step filters one "
             "step. conversation_id reads another session you can read, such as a worker."
         )
 
@@ -161,6 +161,14 @@ class SysJournalWritePlanTool(Tool):
                 "steps": _steps_schema(
                     "Every step of the plan, with unique IDs and no dependency cycles."
                 ),
+                "goal_item_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": (
+                        "User message ID for the initial or replacement goal. "
+                        "A changed ID starts fresh. Omit for refinements or replans."
+                    ),
+                },
                 "workflow_id": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{32}$",
@@ -238,7 +246,7 @@ class SysJournalWriteStatusTool(Tool):
             "'started' when you begin a step yourself, or resume it; 'done' when it achieved "
             "its goal (only done lets later steps start); 'needs_input' only for required data "
             "or access unavailable after relevant lookups, a choice between unresolved "
-            "irreversible external effects, or an explicit human gate still unsatisfied. "
+            "irreversible external effects, or an explicit hold pending user release. "
             "Record the blocked operation, evidence, attempted lookups or recovery and exact "
             "human action needed, and why no default or authorized alternative can finish it. "
             "Cite approval requirements; reuse existing authorization and reversible defaults. "
@@ -291,7 +299,7 @@ class SysJournalWriteNoteTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Add a note to your session's journal: Markdown whose first line is the summary. "
+            "Add a Markdown note to your session's journal. The first line serves as the summary. "
             "Use notes for decisions, measurements and what to check when resuming, and "
             "write one before an external side effect such as a push, merge or deploy. "
             "Point to files, PRs and sessions instead of pasting large content. step "
@@ -308,7 +316,8 @@ class SysJournalWriteNoteTool(Tool):
                     "type": "string",
                     "maxLength": NOTE_BODY_MAX_BYTES,
                     "description": (
-                        f"Markdown, first line first; at most {NOTE_BODY_MAX_BYTES} bytes."
+                        f"At most {NOTE_BODY_MAX_BYTES} UTF-8 bytes. For verbatim copies, "
+                        "add no heading or commentary. Outer whitespace is trimmed."
                     ),
                 },
                 "step": {"type": "string", "pattern": _STEP_ID_PATTERN, "description": _STEP_DESC},

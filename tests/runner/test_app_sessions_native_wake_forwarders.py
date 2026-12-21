@@ -2058,3 +2058,19 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
         runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         await _drain_forwarder_runs(runs)
+
+
+async def test_wake_drain_during_backoff_stops_redelivery(
+    _no_wake_backoff: list[float], _rate_limit_clock: list[float]
+) -> None:
+    """A drain while waiting for Retry-After obsoletes even the inner retry."""
+    parent = "9b1f2c64d0e84a5cb7c1e3f5a6d8b2c4"
+    client = _QueuedResponseServerClient([_rate_limited_wake(parent)])
+    result = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent,
+        "[System: worker completed]",
+        still_needed=lambda: not _rate_limit_clock,
+    )
+    assert result is None
+    assert len(client.calls) == 1

@@ -341,10 +341,9 @@ async def test_reaped_dispatch_wakes_parent_not_just_inbox() -> None:
         )
         assert reaped == [entry]
         assert entry.status == "failed"
+        await asyncio.wait_for(wake_seen.wait(), timeout=5.0)
         payload = inbox.get_nowait()
         assert payload["status"] == "failed"
-
-        await asyncio.wait_for(wake_seen.wait(), timeout=5.0)
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
@@ -1068,7 +1067,9 @@ def test_unconfirmed_idle_completion_carries_status_detail(unconfirmed: bool) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_schedule", [True, False])
 async def test_wake_skipped_when_parent_inbox_already_drained(
+    after_schedule: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -1097,13 +1098,15 @@ async def test_wake_skipped_when_parent_inbox_already_drained(
     subagent_work.register_subagent_work(
         parent_session_id=parent_id, child_session_id=child_id, agent="claude-native", title="impl"
     )
-    # The queued payload is drained before the wake is scheduled.
-    monkeypatch.setattr(subagent_work, "bounded_put", lambda *_a, **_k: None)
+    if not after_schedule:
+        monkeypatch.setattr(subagent_work, "bounded_put", lambda *_a, **_k: None)
     try:
         ack = app.state.mark_subagent_terminal_and_wake(
             child_id, status="completed", output="done", confirmed_completion=True
         )
         assert ack.delivered_now
+        if after_schedule:
+            assert inbox.get_nowait()["output"] == "done"
         assert inbox.empty()
         for _ in range(5):
             await asyncio.sleep(0)

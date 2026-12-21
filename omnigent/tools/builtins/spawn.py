@@ -1672,6 +1672,53 @@ def _bound_history_content_chars(*, tail_items: int, content_max_chars: int) -> 
     return min(content_max_chars, _HISTORY_MAX_TOTAL_CHARS // tail_items)
 
 
+def _user_history_limit(tail_items: int) -> int:
+    """Look past a coordinator progress message in the same bounded query."""
+    return min(tail_items + 1, _HISTORY_MAX_TAIL)
+
+
+def _user_history_page(
+    conversation_id: str,
+    rows: list[dict[str, Any]],
+    *,
+    has_more: bool,
+    tail_items: int,
+    max_chars: int,
+    offset_chars: int,
+) -> str:
+    """Project one chronological message page, keeping its cursor even when no user spoke."""
+    from omnigent.native.request_context import real_user_text
+
+    end = offset_chars + max_chars
+    items = []
+    for row in rows:
+        text = real_user_text(row)
+        if text is None:
+            continue
+        item: dict[str, Any] = {
+            "id": row["id"],
+            "role": "user",
+            "content": text[offset_chars:end],
+        }
+        if end < len(text):
+            item["next_offset_chars"] = end
+        items.append(item)
+    cursor = rows[0]["id"] if rows and has_more else None
+    if len(items) > tail_items:
+        items = items[-tail_items:]
+        has_more = True
+        cursor = items[0]["id"]
+    return json.dumps(
+        {
+            "conversation_id": conversation_id,
+            "items": items,
+            "has_older": has_more,
+            "next_older_than": cursor,
+        },
+        ensure_ascii=False,
+    )
+
+
 class SysSessionGetHistoryTool(Tool):
     """
     Return the recent conversation items (history) of a session.
@@ -1751,6 +1798,13 @@ class SysSessionGetHistoryTool(Tool):
                             "type": "string",
                             "description": "Read only this stored item in the session.",
                         },
+                        "user_only": {
+                            "type": "boolean",
+                            "description": (
+                                "Human messages only. Page with next_older_than. For partial "
+                                "text use item_id and content_offset_chars=next_offset_chars."
+                            ),
+                        },
                         "older_than": {
                             "type": "string",
                             "description": "Read the page before this item (older items only).",
@@ -1786,7 +1840,7 @@ class SysSessionGetHistoryTool(Tool):
                             "description": (
                                 "Characters to skip from the start of each content "
                                 "field before applying content_max_chars. Defaults "
-                                "to 0. To page through one long item, use "
+                                "to 0. Outside user_only, use "
                                 "item_id and step this by content_max_chars "
                                 "until the ' [truncated]' suffix disappears."
                             ),
@@ -1818,6 +1872,7 @@ class SysSessionGetHistoryTool(Tool):
             return resolution
         item_id = resolution.args.get("item_id")
         older_than = resolution.args.get("older_than")
+        user_only = resolution.args.get("user_only") is True
         if item_id and (not isinstance(item_id, str) or not parse_uuid(item_id)):
             return json.dumps({"error": "item_not_found", "item_id": item_id})
         if (
@@ -1858,12 +1913,28 @@ class SysSessionGetHistoryTool(Tool):
         else:
             try:
                 page = resolution.conv_store.list_items(
-                    resolution.child.id, limit=tail_items, order="desc", after=older_than
+                    resolution.child.id,
+                    limit=_user_history_limit(tail_items) if user_only else tail_items,
+                    order="desc",
+                    after=older_than,
+                    type="message" if user_only else None,
                 )
             except StaleCursorError:
                 return json.dumps({"error": "invalid_history_cursor", "older_than": older_than})
             stored_items = list(reversed(page.data))
             has_more = page.has_more
+        if user_only:
+            return _user_history_page(
+                resolution.child.id,
+                [
+                    {**item.data.model_dump(), "type": item.type, "id": item.id}
+                    for item in stored_items
+                ],
+                has_more=has_more,
+                tail_items=tail_items,
+                max_chars=content_max_chars,
+                offset_chars=content_offset_chars,
+            )
         items: list[dict[str, Any]] = [
             {
                 "id": item.id,

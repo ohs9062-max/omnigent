@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
@@ -382,22 +383,16 @@ async def test_request_phase_ask_decline_collapses_to_deny(
     assert resp.json()["result"] == "POLICY_ACTION_DENY"
 
 
+@pytest.mark.parametrize("wrapper", [CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE])
+@pytest.mark.parametrize("raw_text", [False, True])
 async def test_request_phase_skips_gate_when_web_prompt_pending(
+    raw_text: bool,
+    wrapper: str,
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
 ) -> None:
-    """
-    A REQUEST-phase eval is skipped (ALLOW) when a web prompt is in flight.
-
-    A native session's ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` for
-    every prompt, but a web-UI prompt was already gated server-side by
-    ``_evaluate_input_policy`` before injection. The presence of a
-    ``pending_inputs`` entry marks the prompt as web-origin, so the endpoint
-    short-circuits to ALLOW rather than re-gating (which would double-prompt
-    the human). If the dedup regressed, the ASK policy below would enter the
-    gate instead of returning a clean ALLOW.
-    """
+    """Only the already gated web prompt skips the native request gate."""
     from omnigent.runtime import pending_inputs
 
     # If the dedup is bypassed and the gate runs, this records the failure.
@@ -428,22 +423,42 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
     agent = await create_test_agent(auth_client, user=OWNER)
     session_id = await _create_session_as(auth_client, OWNER, agent["id"])
 
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omnigent.wrapper": wrapper})
     # Mark a web-composer prompt as in flight (recorded at POST /events for a
     # native session, before the runner forward).
     pending_inputs.record(session_id, [{"type": "input_text", "text": "delete prod"}])
+    request = _request_request("delete prod")
+    if raw_text:
+        request["event"]["data"] = "delete prod"
     try:
         resp = await auth_client.post(
             f"/v1/sessions/{session_id}/policies/evaluate",
-            json=_request_request("delete prod"),
+            json=request,
             headers={"X-Forwarded-Email": OWNER},
         )
+        assert gate_ran["called"] is False
+        other = await auth_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_request_request("different terminal instruction"),
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        assert other.status_code == 200
+        assert gate_ran["called"] is True
+        gate_ran["called"] = False
+        repeated = await auth_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=request,
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        assert repeated.status_code == 200
+        assert pending_inputs.snapshot_for(session_id)
     finally:
         pending_inputs.reset_for_tests()
 
     assert resp.status_code == 200, resp.text
     # Skipped → clean ALLOW, and the ASK gate was never entered.
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
-    assert gate_ran["called"] is False, "dedup must skip the gate when a web prompt is pending"
+    assert gate_ran["called"] is True, "terminal prompt must still enter the gate"
 
 
 @pytest.mark.parametrize(

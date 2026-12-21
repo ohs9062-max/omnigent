@@ -57,16 +57,21 @@ def _run_policy_hook(command: str, *, path: str) -> str:
     return result.stdout
 
 
-def test_policy_added_mid_session_applies_once_allow_window_ends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("managed", [True, False])
+def test_policy_added_mid_session_respects_native_allow_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool
 ) -> None:
-    """The window delays a new policy by at most 60 s; after that the server enforces it."""
+    """A managed hook checks immediately. A policy-free hook caches for at most 60 s."""
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     config = tmp_path / "server.yaml"
     config.write_text(yaml.safe_dump({"native_hook_allow_cache_seconds": 60}), encoding="utf-8")
     with (
-        isolated_local_server(tmp_path / "server", extra_args=["--config", str(config)]) as url,
+        isolated_local_server(
+            tmp_path / "server",
+            env={"OMNIGENT_FEATURES": "harness_controls" if managed else "-harness_controls"},
+            extra_args=["--config", str(config)],
+        ) as url,
         httpx.Client(base_url=url, trust_env=False, timeout=30) as client,
     ):
         bundle = bundle_files({"config.yaml": yaml.safe_dump(_AGENT).encode()})
@@ -84,7 +89,10 @@ def test_policy_added_mid_session_applies_once_allow_window_ends(
         # No policies yet: the server allows the call and opens a ~60 s window.
         assert _run_policy_hook(command, path=path) == ""
         expiry = int((bridge_dir / "policy_allow_until").read_text().split()[0])
-        assert 50 < expiry - time.time() <= 60
+        if managed:
+            assert expiry == 0
+        else:
+            assert 50 < expiry - time.time() <= 60
 
         # A policy added from outside the agent (web UI or API) denies every tool call.
         added = client.post(
@@ -97,6 +105,15 @@ def test_policy_added_mid_session_applies_once_allow_window_ends(
             },
         )
         added.raise_for_status()
+
+        if managed:
+            denied_now = json.loads(_run_policy_hook(command, path=path))
+            assert denied_now["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert (
+                "Exceeded 0 tool calls"
+                in denied_now["hookSpecificOutput"]["permissionDecisionReason"]
+            )
+            return
 
         # Inside the window the hook still answers in the shell.
         assert _run_policy_hook(command, path=path) == ""

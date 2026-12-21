@@ -1660,3 +1660,374 @@ async def test_an_automations_runs_list_the_steps_of_their_latest_plans(
     assert runs[1]["plan_id"] == plan_id
     assert runs[1]["steps"] == shown["steps"]
     assert runs[1]["statuses"] == shown["statuses"]
+
+
+async def test_goal_change_resets_progress_only_for_new_session_request(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    session_id = _session(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    def request_id(session: str, goal: str) -> str:
+        return store.append(
+            session,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_1",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": goal}]),
+                )
+            ],
+        )[0].id
+
+    first = request_id(session_id, "First")
+    second = request_id(session_id, "Second")
+    url = f"/v1/sessions/{session_id}/journal"
+    headers = _runner(session_id)
+    plan: dict[str, object] = {"name": "Ship", "steps": [{"id": "deploy", "name": "Deploy"}]}
+    for invalid in (request_id(_session(db_uri), "Foreign"), "x" * 32):
+        result = await client.post(
+            url, json=_write("plan", dict(plan, goal_item_id=invalid), invalid), headers=headers
+        )
+        assert result.status_code == 400, result.text
+    for i, goal in enumerate((first, None, first, second)):
+        content = dict(plan, goal_item_id=goal) if goal else plan
+        result = await client.post(url, json=_write("plan", content, f"plan{i}"), headers=headers)
+        assert result.status_code == 200, result.text
+        if not i:
+            for status in ("started", "done"):
+                resp = await client.post(
+                    url,
+                    json=_write(
+                        "status", {"status": status, "text": "tested"}, status, step="deploy"
+                    ),
+                    headers=headers,
+                )
+                assert resp.status_code == 200, resp.text
+        result = await client.get(
+            url,
+            params={"kind": "plan", "order": "desc", "limit": 1, "include_step_status": "true"},
+            headers=_headers(),
+        )
+        active = result.json()["data"][0]["content"]
+        assert active["goal_item_id"] == (goal or first)
+        assert active["step_status"] == ({} if goal == second else {"deploy": "done"})
+
+
+async def test_restoration_and_handoff_follow_same_user_and_journal_rows(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise both readers against the real session items and journal HTTP contracts."""
+    from collections import OrderedDict
+
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.native.context_upkeep import take_context_state, write_context_state
+    from omnigent.runner import tool_dispatch
+
+    session = _session(db_uri)
+    client.headers.update(_headers())
+    store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", OrderedDict())
+
+    def add(text: str) -> str:
+        return store.append(
+            session,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_1",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+                )
+            ],
+        )[0].id
+
+    async def record(kind: str, content: dict[str, object], key: str, **fields: object) -> None:
+        response = await client.post(
+            f"/v1/sessions/{session}/journal",
+            headers=_runner(session),
+            json=_write(kind, content, key, **fields),
+        )
+        assert response.status_code == 200, response.text
+
+    first = add("원래 목표")
+    plan = {"name": "review", "steps": [{"id": "check", "name": "review diff"}]}
+    await record("plan", dict(plan, goal_item_id=first), "initial")
+    await record("note", {"body": "superseded note"}, "old")
+    ban = "운영  배포 금지\n기존 세션 보존"
+    add(ban)
+    sent, revision = await tool_dispatch._with_original_request(
+        "check", session, "child", server_client=client
+    )
+    assert ban in sent and "원래 목표" in sent
+    tool_dispatch._ack_requests(session, "child", revision)
+    goal = add("변경 목표")
+    await record("plan", dict(plan, goal_item_id=goal), "replacement")
+    await record("status", {"status": "started"}, "running", step="check")
+    await record("note", {"body": "pending independent check"}, "active")
+    from omnigent.runner.journal_tools import execute_journal_tool
+
+    current = await execute_journal_tool(
+        "sys_journal_read",
+        json.dumps({"kind": "plan", "limit": 1}),
+        server_client=client,
+        conversation_id=session,
+    )
+    (entry,) = json.loads(current)["entries"]
+    assert entry["goal_item_id"] == goal
+    assert entry["step_status"] == {"check": "started"}
+    delta, _ = await tool_dispatch._with_original_request(
+        "check", session, "child", server_client=client
+    )
+    assert "변경 목표" in delta and ban not in delta and "원래 목표" not in delta
+    for reason, source in (("compaction", "compact"), ("resume", "resume"), ("rollover", "clear")):
+        assert await write_context_state(client, session, tmp_path, reason=reason)
+        assert not take_context_state(tmp_path, "resume" if source != "resume" else "compact")
+        restored = take_context_state(tmp_path, source)
+        assert not take_context_state(tmp_path, source)
+        assert "superseded note" not in restored
+        for value in (
+            "원래 목표",
+            ban,
+            "변경 목표",
+            "Goal item: " + goal,
+            "[started] review diff",
+            "pending independent check",
+        ):
+            assert restored.count(value) == 1, (reason, value, restored)
+
+    store.append(
+        session,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_2",
+                data=MessageData(
+                    role="assistant",
+                    agent="coordinator",
+                    content=[{"type": "output_text", "text": "report"}],
+                ),
+            )
+        ],
+    )
+    args: dict[str, object] = {"conversation_id": session, "user_only": True, "tail_items": 1}
+    latest = json.loads(await tool_dispatch._session_get_history_via_rest(args, client))
+    assert [item["content"] for item in latest["items"]] == ["변경 목표"]
+    assert latest["has_older"] and latest["next_older_than"] == goal
+    previous = json.loads(
+        await tool_dispatch._session_get_history_via_rest(
+            {**args, "older_than": latest["next_older_than"]}, client
+        )
+    )
+    assert [item["content"] for item in previous["items"]] == [ban]
+    assert previous["has_older"]
+    oldest = json.loads(
+        await tool_dispatch._session_get_history_via_rest(
+            {**args, "older_than": previous["next_older_than"]}, client
+        )
+    )
+    assert [item["content"] for item in oldest["items"]] == ["원래 목표"]
+    assert not oldest["has_older"]
+
+    literal = "원문 [truncated]\n  지시 유지🚀 [truncated]"
+    source = add(literal)
+    query = {**args, "item_id": source, "content_max_chars": 14}
+    chunks = []
+    for _ in range(3):
+        result = json.loads(await tool_dispatch._session_get_history_via_rest(query, client))
+        (row,) = result["items"]
+        chunks.append(row["content"])
+        if "next_offset_chars" not in row:
+            break
+        query["content_offset_chars"] = row["next_offset_chars"]
+    assert chunks[0] == "원문 [truncated]"
+    assert "".join(chunks) == literal and "next_offset_chars" not in row
+
+
+async def test_plan_exposes_only_current_blockers(client: httpx.AsyncClient, db_uri: str) -> None:
+    sid = _session(db_uri)
+    url = f"/v1/sessions/{sid}/journal"
+    plan = {"name": "Check", "steps": [{"id": "check", "name": "Check"}]}
+    response = await client.post(url, json=_write("plan", plan, "p"), headers=_runner(sid))
+    assert response.is_success, response.text
+    for state in ("failed", "started", "done"):
+        body = _write("status", {"status": state, "text": "evidence"}, state, step="check")
+        response = await client.post(url, json=body, headers=_runner(sid))
+        assert response.is_success, response.text
+        page = await client.get(
+            url, params={"kind": "plan", "include_step_status": "true"}, headers=_headers()
+        )
+        content = page.json()["data"][0]["content"]
+        assert content.get("step_blockers") == (
+            {"check": "evidence"} if state == "failed" else None
+        )
+        assert content.get("step_progress") == (
+            {"check": "evidence"} if state == "started" else None
+        )
+
+
+async def test_resume_reads_native_progress_only_without_a_journal_plan(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.native.request_context import fetch_work_state
+
+    store = SqlAlchemyConversationStore(db_uri)
+    sid = _session(db_uri)
+    todos = [
+        {"content": "old task", "status": "completed", "activeForm": "old task"},
+        {"content": "inspect C13", "status": "in_progress", "activeForm": "inspect C13"},
+    ]
+    client.headers.update(_headers())
+    for session in (
+        sid,
+        _session(db_uri, parent_conversation_id=sid),
+        _session(db_uri, labels={CREATED_BY_SESSION_LABEL_KEY: sid}),
+        _session(db_uri, labels={SCHEDULED_TASK_RUN_LABEL_KEY: uuid.uuid4().hex}),
+        _session(db_uri, labels={"omnigent.harness_controls": "off"}),
+    ):
+        assert store.set_session_todos(session, todos)
+        saved = store.get_conversation(session)
+        assert saved and saved.session_todos == todos
+        state, _ = await fetch_work_state(client, session)
+        assert ("inspect C13" in state) == (session == sid)
+        assert "old task" not in state
+    assert await fetch_work_state(client, sid, allow_native=False) == ("", None)
+    url = f"/v1/sessions/{sid}/journal"
+    assert (await client.get(url)).json()["data"] == []
+    plan = {"name": "current", "steps": [{"id": "check", "name": "check"}]}
+    response = await client.post(url, json=_write("plan", plan, "p"), headers=_runner(sid))
+    assert response.is_success, response.text
+    status = _write("status", {"status": "started", "text": "see evidence.md"}, "s", step="check")
+    response = await client.post(url, json=status, headers=_runner(sid))
+    assert response.is_success, response.text
+    state, _ = await fetch_work_state(client, sid)
+    assert "inspect C13" not in state and "see evidence.md" in state
+    from omnigent.runner.journal_tools import execute_journal_tool
+
+    result = await execute_journal_tool(
+        "sys_journal_read",
+        json.dumps({"kind": "plan", "limit": 1}),
+        server_client=client,
+        conversation_id=sid,
+    )
+    current = json.loads(result)["entries"][0]
+    assert current["step_status"] == {"check": "started"}
+    assert current["step_progress"] == {"check": "see evidence.md"}
+    detail = "D13 검증 근거 " * 40
+    status = _write("status", {"status": "started", "text": detail}, "long", step="check")
+    response = await client.post(url, json=status, headers=_runner(sid))
+    assert response.is_success, response.text
+    state, _ = await fetch_work_state(client, sid)
+    assert "sys_journal_read kind=status step=check" in state
+    assert "see evidence.md" not in state and "D13" not in state
+    page = await client.get(
+        url, params={"kind": "status", "step": "check", "order": "desc", "limit": 1}
+    )
+    assert page.json()["data"][0]["content"]["text"].strip() == detail.strip()
+
+
+async def test_coordinator_compact_requires_omnigent_state(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.native.request_context import fetch_work_state
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.spec.types import AgentSpec
+
+    sid = _session(db_uri)
+    child = _session(db_uri, parent_conversation_id=sid)
+    client.headers.update(_headers())
+    registry = SessionResourceRegistry()
+    queued: list[str] = []
+
+    def request(session: str) -> dict[str, bool]:
+        queued.append(session)
+        return {"queued": True}
+
+    async def compact(session: str) -> str:
+        registry.set_harness_controls(session, True)
+        return await execute_tool(
+            tool_name="sys_session_compact",
+            arguments="{}",
+            agent_spec=AgentSpec(spec_version=1),
+            resource_registry=registry,
+            server_client=client,
+            conversation_id=session,
+            request_compaction=request,
+        )
+
+    assert "sys_journal_write_note" in await compact(sid)
+    assert queued == []
+    assert json.loads(await compact(child))["queued"]
+    url = f"/v1/sessions/{sid}/journal"
+    note = _write("note", {"body": "D13 / 14 / awaiting approval"}, "n")
+    response = await client.post(url, json=note, headers=_runner(sid))
+    assert response.is_success, response.text
+    assert json.loads(await compact(sid))["queued"]
+    assert queued == [child, sid]
+    assert "D13 / 14 / awaiting approval" in (await fetch_work_state(client, sid))[0]
+    assert len((await client.get(url)).json()["data"]) == 1
+
+
+@pytest.mark.parametrize(
+    "tasks", [["x" * 200], ["x" * 200 + " except release"], ["   "], ["a", "b", "c", "d"]]
+)
+async def test_native_checkpoint_requires_complete_hints(
+    client: httpx.AsyncClient, db_uri: str, tasks: list[str]
+) -> None:
+    from omnigent.native.request_context import fetch_work_state
+
+    sid = _session(db_uri)
+    todos = [
+        {"content": text, "status": "in_progress", "activeForm": "checking"} for text in tasks
+    ]
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_session_todos(sid, todos)
+    client.headers.update(_headers())
+    response = await client.get(
+        f"/v1/sessions/{sid}/journal",
+        params={
+            "kind": "plan",
+            "include_step_status": "true",
+            "check_compaction": "true",
+            "order": "desc",
+            "limit": 1,
+        },
+    )
+    assert response.is_success
+    valid = tasks == ["x" * 200]
+    assert response.json().get("checkpoint_missing", False) is not valid
+    state, _ = await fetch_work_state(client, sid)
+    assert bool(state) is valid
+    saved = store.get_conversation(sid)
+    assert saved and saved.session_todos == todos
+
+
+async def test_native_progress_is_restored_as_a_unit_or_read_on_demand(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.native.request_context import build_context_state_block
+    from omnigent.runner.journal_tools import execute_journal_tool
+
+    sid = _session(db_uri)
+    texts = ["candidate " + "a" * 165, "except release " + "b" * 165, "check " + "c" * 165]
+    todos = [
+        {"content": text, "status": "in_progress", "activeForm": "checking"} for text in texts
+    ]
+    assert SqlAlchemyConversationStore(db_uri).set_session_todos(sid, todos)
+    client.headers.update(_headers())
+    small = await build_context_state_block(client, sid, reason="resume", max_chars=640)
+    assert "sys_journal_read kind=plan limit=1" in small
+    assert all(text not in small for text in texts)
+    large = await build_context_state_block(client, sid, reason="resume")
+    assert all(text in large for text in texts)
+    response = await execute_journal_tool(
+        "sys_journal_read",
+        json.dumps({"kind": "plan", "limit": 1}),
+        server_client=client,
+        conversation_id=sid,
+    )
+    result = json.loads(response)
+    assert result["entries"] == []
+    assert result["unverified_native_progress"] == texts

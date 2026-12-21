@@ -29,7 +29,7 @@ write hidden checkpoints; copied references point to the fork's own entries.
 | -------- | ---------- | ---------------------------------------------------------------------------- |
 | `plan`   | agent      | `name`, `steps` (the whole graph), `version` (set by Omnigent), `source`     |
 | `status` | agent      | `status` (`started`, `done`, `needs_input` or `failed`) and `text`, for one step |
-| `note`   | agent      | `body`: Markdown whose first line is the summary                             |
+| `note`   | agent      | `body`: Markdown whose first line serves as the summary                             |
 
 The newest `plan` entry is the session's current plan; earlier ones stay as
 history, numbered v1, v2, …. A plan has a name that says its goal in a few
@@ -423,6 +423,50 @@ tab fetches whatever it missed, and while the stream is down it checks every
 30 seconds.
 
 ## API
+
+A plan may include `goal_item_id`, the ID of a user message in this session.
+Set it when the user replaces the goal. Replanning without the field keeps
+the current reference within the run. Changing an established reference
+starts a fresh run, so older steps and notes cannot satisfy the new goal.
+On reads with `include_step_status=true`, a plan can also return
+`run_start_position`, the journal boundary that starts the run, when present. Clients reading
+older servers should tolerate its absence. The optional response field
+`step_blockers` maps failed steps and steps needing input to their latest
+status text in this run if it fits in 200 characters. For longer reasons,
+read the status by step. The field is omitted when no short reasons remain.
+Use `sys_journal_read(kind="plan", limit=1)` without a cursor to read
+the current graph and available statuses in one request. The plan also
+exposes its description and original goal item ID when present.
+To recover the exact message, use `sys_session_get_history` with the session's
+`conversation_id`, the goal ID as `item_id`, and `user_only=true`. If the
+item includes `next_offset_chars`, pass that value as `content_offset_chars`
+on the next read of the same item. Concatenate the returned content verbatim.
+The user-only view keeps literal truncation markers in the original text.
+For an active step, `step_progress` carries the latest started text up to
+200 characters. A null value directs the coordinator to read the longer
+status with `sys_journal_read` for that step.
+For verbatim notes the source first line doubles as the summary. Add no
+heading. Existing note normalization trims outer whitespace. Retrieve exact
+user input from session history by item ID.
+On an unfiltered first plan page with no plan and `include_step_status=true`,
+a managed interactive coordinator can receive `native_progress` from its
+stored native task list. This carries at most three in-progress descriptions
+of up to 200 characters each. A blank description, longer task or larger
+set suppresses the whole hint list. The native task list stays intact.
+Treat these as hints to check against the
+current request. They never satisfy verification or rollover requirements.
+If the group cannot fit, the coordinator can read its own hints with
+`sys_journal_read(kind="plan", limit=1)` as `unverified_native_progress`.
+The response keeps `entries` empty. Stored tasks missing only the display
+form use the content as a fallback on load. New event validation is unchanged.
+For coordinator-initiated `sys_session_compact`, the same plan request
+with `check_compaction=true` returns `checkpoint_missing=true` when there
+is no plan, usable native progress or note. The coordinator must save work
+before queuing. Presence alone does not establish relevance or completion.
+Automatic compaction and user commands remain independent of this check.
+When only human input and dependent steps remain, the managed Stop hook
+allows the turn to end and records an unresolved outcome. An independent
+ready step, active child or missing verification step still triggers the gate.
 
 | Method | Path                       | Notes                                                                                                                                                                                                           |
 | ------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

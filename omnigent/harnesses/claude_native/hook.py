@@ -229,7 +229,7 @@ def stop_gate_output(bridge_dir: Path, payload: dict[str, object]) -> dict[str, 
     """
     Ask the server whether this Stop must be blocked (harness control P0-4/5/6).
 
-    The server owns the block count (at most two per reason) and records unresolved
+    The server owns the block count (one correction per unchanged reason) and records unresolved
     outcomes; it answers DENY with reasons only while it still wants a block. A block is
     ``{"decision": "block", "reason": ...}``, the shape Claude Code reads from a Stop
     hook. Any failure passes the stop.
@@ -348,8 +348,41 @@ def record_hook_payload(
         rotated_session_id = _rotate_session_on_fork(bridge_dir)
         if rotated_session_id:
             payload["omnigent_fork_rotated_to"] = rotated_session_id
+    # A fast summary can consume the pending compact edge in the very poll
+    # that sees PreCompact. Keep the edge open until the forwarder publishes
+    # its snapshot, without adding a second reader of the session journal.
+    snapshot = None
+    if (
+        payload.get("hook_event_name") == "PreCompact"
+        and not payload.get("agent_id")
+        and "subagents" not in Path(str(transcript_path or "")).parts
+    ):
+        from omnigent.native.context_upkeep import (
+            CONTEXT_STATE_FILE,
+            read_compact_window,
+            take_context_state,
+        )
+
+        if read_compact_window(bridge_dir) is not None:
+            snapshot = bridge_dir / CONTEXT_STATE_FILE
+            # Retire a snapshot left by a failed compact, never a resume or clear.
+            take_context_state(bridge_dir, "compact")
     try:
         record_hook_event(bridge_dir, payload)
+        if snapshot is not None:
+            deadline = time.monotonic() + 2.0
+            from omnigent.native.context_upkeep import STATE_REASON_PREFIX
+
+            reason = f"{STATE_REASON_PREFIX}compaction\n".encode()
+            while time.monotonic() < deadline:
+                # A leftover resume/clear file is not the publisher's answer.
+                try:
+                    with snapshot.open("rb") as stream:
+                        if stream.read(len(reason)) == reason:
+                            break
+                except FileNotFoundError:
+                    pass
+                time.sleep(0.05)
     except Exception as exc:  # noqa: BLE001 - hook must not break Claude Code.
         print(
             f"omnigent claude hook: failed to record hook: {exc}",

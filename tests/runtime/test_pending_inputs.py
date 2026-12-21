@@ -1416,3 +1416,29 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+@pytest.mark.parametrize("marker", ["", "[Attached: /tmp/two.txt]\n\n"])
+def test_verbatim_echo_preserves_earlier_indentation_and_files(marker: str) -> None:
+    first = [
+        {"type": "input_file", "file_id": "one"},
+        {"type": "input_text", "text": "if x:\n    run()"},
+    ]
+    second = [
+        {"type": "input_file", "file_id": "two"},
+        {"type": "input_text", "text": "if x:\n  run()"},
+    ]
+    pending_inputs.record("conv_a", first)
+    pending_inputs.record("conv_a", second)
+    match = pending_inputs.resolve_matching_text(
+        "conv_a",
+        marker + "if x:\n  run()",
+        prefer_verbatim=True,
+        report_ambiguity=True,
+    )
+    assert match.matched and match.matched.content == second
+    assert not match.skipped and not match.uncertain
+    earlier = pending_inputs.resolve_matching_text(
+        "conv_a", "if x:\n    run()", prefer_verbatim=True
+    )
+    assert earlier.matched and earlier.matched.content == first

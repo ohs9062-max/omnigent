@@ -6038,11 +6038,27 @@ def create_runner_app(
         *,
         delivery: _InboxWakeDelivery,
     ) -> None:
+        def still_needed() -> bool:
+            inbox = _session_inboxes.get(parent_id)
+            return (
+                _stranded_wake_kinds.get(parent_id) is delivery
+                and inbox is not None
+                and child_id in _unread_inbox_handle_ids(parent_id)
+            )
+
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
+            server_client,
+            parent_id,
+            notice,
+            created_by=created_by,
+            stable_id=delivery.stable_id,
+            still_needed=still_needed,
         )
         # A delayed reply from an older episode must not clear its recovery wake.
         if _stranded_wake_kinds.get(parent_id) is not delivery:
+            return
+        if delivered is None:
+            _rewake_parent_if_inbox_stranded(parent_id)
             return
         if delivered:
             _stranded_wake_parents.discard(parent_id)
@@ -6116,6 +6132,24 @@ def create_runner_app(
         _wake_task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_wake_task)
 
+    def _turn_handoff_pending(session_id: str) -> bool:
+        """Only yield to a queued compact or a tracked child with automatic delivery."""
+        if session_id in _session_compact_pending:
+            return True
+        if session_id not in _session_inboxes:
+            return False
+        # HTTP relay threads read a snapshot while the runner registers children.
+        children = _subagent_work_by_parent.get(session_id)
+        if not children:
+            return False
+        return any(
+            (entry := _subagent_work_by_child.get(child_id)) is not None
+            and entry.parent_session_id == session_id
+            and entry.status in ("launching", "running", "waiting")
+            and subagent_needs_inbox_wake(entry)
+            for child_id in children.copy()
+        )
+
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
@@ -6127,6 +6161,7 @@ def create_runner_app(
                 agent=entry.agent,
                 title=entry.title,
                 status=entry.status,
+                unconfirmed_idle=entry.status_detail == "unconfirmed_idle",
                 pending=None,
             ),
             source_id=entry.child_session_id,
@@ -6159,6 +6194,7 @@ def create_runner_app(
         items = [inbox.get_nowait() for _ in range(inbox.qsize())]
         for item in items:
             inbox.put_nowait(item)
+            inbox.task_done()  # Balance this peek without completing the queued work.
         return {handle_id for item in items if isinstance(handle_id := item.get("handle_id"), str)}
 
     def _schedule_latest_inbox_wake(session_id: str, *, is_rewake: bool = False) -> None:
@@ -6637,6 +6673,7 @@ def create_runner_app(
                         loop=asyncio.get_running_loop(),
                         policy_client=server_client,
                         session_id=session_id,
+                        turn_handoff_pending=lambda: _turn_handoff_pending(session_id),
                         file_change_observer=_observe_native_file_changes,
                     )
         except (OSError, RuntimeError):

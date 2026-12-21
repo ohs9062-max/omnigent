@@ -105,18 +105,23 @@ async def upkeep(
     if state.last_rollover_at is not None and clock - state.last_rollover_at < ROLLOVER_COOLDOWN_S:
         return None
     state.last_rollover_at = clock
-    _logger.warning(
-        "context of %s is %d tokens, past its %d window after a failed compaction; rolling over",
-        session_id,
-        tokens,
-        window,
+    from omnigent.harnesses.claude_native.bridge import (
+        inject_slash_command,
+        rollover_stop_revision,
     )
-    if not await write_context_state(client, session_id, bridge_dir, reason="rollover"):
-        return None  # nothing to carry over safely; leave the session as it is
-    from omnigent.harnesses.claude_native.bridge import inject_slash_command
 
+    stop = rollover_stop_revision(bridge_dir)
+    if stop is None:
+        return None
+    if not await write_context_state(client, session_id, bridge_dir, reason="rollover"):
+        return None
+    if read_compact_window(bridge_dir) != window:
+        drop_context_state(bridge_dir)
+        return None
     try:
-        await asyncio.to_thread(inject_slash_command, bridge_dir, command="/clear", timeout_s=1.0)
+        await asyncio.to_thread(
+            inject_slash_command, bridge_dir, command="/clear", timeout_s=1.0, rollover_stop=stop
+        )
     except (RuntimeError, ValueError, OSError):
         drop_context_state(bridge_dir)
         _logger.warning("rollover /clear for %s not typed", session_id, exc_info=True)

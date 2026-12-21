@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from omnigent.native.context_upkeep import CONTEXT_STATE_FILE, write_context_state
+from omnigent.runner.native.orchestration import _COORDINATOR_CONTEXT_INSTRUCTIONS
 from tests.e2e._codex_loopback_resume import (
     CANARY_REPLY,
     run_cold_resume_turn,
@@ -90,7 +91,6 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
     child_home = tmp_path / "home"
     for path in (source_home, codex_home, bridge_dir, workspace, child_home):
         path.mkdir()
-    bridge_dir.chmod(0o700)  # The app-server socket directory is private.
     # Keep the real harness from importing the developer's Codex config,
     # login, hooks, or plugins into this isolated native process.
     monkeypatch.setenv("CODEX_HOME", str(source_home))
@@ -99,12 +99,25 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
 
     def session_state(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/items"):
-            items = [_stored_session_items()[0]]
+            items = [
+                {
+                    "id": key * 32,
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                }
+                for key, text in (
+                    ("c", "Continue only after verification."),
+                    ("b", "PRESERVE_EXISTING_SESSIONS"),
+                    ("a", "Run continuity check"),
+                )
+            ]
         elif request.url.params.get("kind") == "plan":
             items = [
                 {
                     "content": {
                         "name": "Run continuity check",
+                        "goal_item_id": "a" * 32,
                         "steps": [{"id": "resume", "name": "Apply remaining user constraints"}],
                         "step_status": {"resume": "started"},
                     }
@@ -138,6 +151,7 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
         session_id=_SESSION_ID,
         prompt="Continue after the cold resume.",
         config_overrides=["model_context_window=10000"],
+        developer_instructions=_COORDINATOR_CONTEXT_INSTRUCTIONS,
     )
 
     assert turn.terminal_event.get("method") == "turn/completed", turn.terminal_event
@@ -148,10 +162,14 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
     )
     assert _OUTPUT_MARKER in json.dumps(turn.provider_requests[0].get("input"))
     assert _OUTPUT_MARKER not in turn_input
+    assert json.dumps(turn.provider_requests[-1]).count("Set goal_item_id") == 1
     # The loopback reply to the compaction request becomes the summary Codex resends.
     assert CANARY_REPLY in turn_input
     assert not (bridge_dir / CONTEXT_STATE_FILE).exists()
-    assert any(
-        "[started] Apply remaining user constraints" in json.dumps(request)
-        for request in turn.provider_requests
-    )
+    for required in (
+        "[started] Apply remaining user constraints",
+        "Goal item: " + "a" * 32,
+        "PRESERVE_EXISTING_SESSIONS",
+        "Continue only after verification.",
+    ):
+        assert turn_input.count(required) == 1, required

@@ -6,6 +6,7 @@ import asyncio
 import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from omnigent.runner.tool_dispatch import (
@@ -115,3 +116,30 @@ async def test_async_self_compaction_requires_a_direct_call() -> None:
     assert tasks == {}
     assert inbox.empty()
     request_compaction.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "page", "blocked"),
+    [
+        (403, {}, True),
+        (500, {}, True),
+        (200, {}, True),
+        (200, {"data": [], "checkpoint_missing": "false"}, True),
+        (200, {"data": []}, False),
+        (404, {"error": {"message": "Workflows are disabled"}}, False),
+    ],
+)
+async def test_checkpoint_compatibility(code: int, page: dict, blocked: bool) -> None:
+    from omnigent.runner.journal_tools import compaction_checkpoint_error
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.params["check_compaction"] == "true"
+        return httpx.Response(code, json=page)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        error = await compaction_checkpoint_error(client, "conv")
+    assert (error is not None) is blocked

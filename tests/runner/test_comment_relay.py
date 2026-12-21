@@ -2467,3 +2467,36 @@ async def test_failed_launch_rolls_back_only_new_relay(
                 await c.delete(f"/v1/sessions/{session_id}")
         shutil.rmtree(bridge_dir, ignore_errors=True)
         shutil.rmtree(next_bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("app", [True], indirect=True)
+async def test_turn_handoff_tracks_only_this_parents_deliverable_work(
+    relay_env: _RelayEnv, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner import subagent_work
+
+    start = Mock(wraps=bridge.start_tool_relay)
+    monkeypatch.setattr(bridge, "start_tool_relay", start)
+    parent = relay_env.session_id
+    response = await _launch_terminal(relay_env.client, parent, bridge_inject_dir=True)
+    assert response.status_code == 200
+    pending = start.call_args.kwargs["turn_handoff_pending"]
+    assert not pending()
+    app.state.session_compact_pending.add(parent)
+    assert pending()
+    app.state.session_compact_pending.discard(parent)
+    monkeypatch.setitem(subagent_work._session_inboxes_ref, parent, asyncio.Queue())
+    child = "test-handoff-child"
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent, child_session_id=child, agent="worker", title="review"
+    )
+    try:
+        assert pending()
+        entry.status = "completed"
+        assert not pending()
+        entry.status = "running"
+        entry.wrapper_label = subagent_work.ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE
+        assert not pending()
+    finally:
+        subagent_work.unregister_subagent_work(child)
+    assert not pending()

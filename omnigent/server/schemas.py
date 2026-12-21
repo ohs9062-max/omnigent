@@ -3655,6 +3655,8 @@ class SessionJournalPage(BaseModel):
     first_id: str | None = None
     last_id: str | None = None
     has_more: bool = False
+    checkpoint_missing: bool = Field(default=False, exclude_if=lambda value: not value)
+    native_progress: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkflowStep(BaseModel):

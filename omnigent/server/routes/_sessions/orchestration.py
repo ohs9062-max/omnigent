@@ -3952,16 +3952,26 @@ async def _persist_external_conversation_item_unlocked(
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
         # hand it to THIS message (see ``omnigent.runtime.pending_inputs``).
-        # Skipped older entries are persisted as undelivered. A miss falls back
-        # to the oldest entry, except for Kiro, whose prompt text is exact.
+        # A managed root must not attach an unrelated pending web submission
+        # to a direct terminal message just because it arrived first.
+        from omnigent.policies.builtins.harness_controls import harness_controls_apply
+
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        managed_input = (
+            item.stable_id is not None
+            and conv.root_conversation_id == conv.id
+            and native_agent is not None
+            and native_agent.harness in {"claude-native", "codex-native"}
+            and harness_controls_apply(conv.labels)
+        )
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            **({"prefer_verbatim": True} if managed_input else {}),
             **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
@@ -3991,7 +4001,9 @@ async def _persist_external_conversation_item_unlocked(
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
         if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
-            drained = pending_inputs.resolve_oldest(session_id, hold=True)
+            drained = pending_inputs.resolve_oldest(
+                session_id, hold=True, unmatched_text=text if managed_input else None
+            )
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none
@@ -3999,6 +4011,29 @@ async def _persist_external_conversation_item_unlocked(
                 pending_inputs.mark_uncertain(session_id)
         if drained is not None:
             cleared_pending_id = drained.pending_id
+            # The native transcript may normalize whitespace in commands or code.
+            # Preserve the submitted blocks on a confirmed text match only.
+            if (
+                managed_input
+                and match_method in {"normalized_text", "attachment_normalized_text"}
+                and isinstance(item.data, MessageData)
+                and all(block.get("type") in ("text", "input_text") for block in item.data.content)
+            ):
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(
+                            update={
+                                "content": drained.content,
+                                "user_authored": item.data.user_authored
+                                or (
+                                    drained.origin is None
+                                    and item.data.origin is None
+                                    and not item.data.is_meta
+                                ),
+                            }
+                        )
+                    }
+                )
             item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.

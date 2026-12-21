@@ -148,3 +148,11 @@ def test_session_state_writes_read_only_the_shared_state(conversation_store, wri
     assert len([statement for statement in statements if statement.startswith("SELECT ")]) == 2
     assert not any(statement.startswith("UPDATE ") for statement in statements)
     assert conversation_store.get_conversation(conv.id) == loaded
+
+
+def test_saved_task_missing_display_form_survives_recovery():
+    old = {"content": "hold release", "status": "in_progress"}
+    raw = json.dumps({store_module._SESSION_TODOS_STATE_KEY: [TODOS[0], old]})
+    _, tasks = store_module._decode_session_state(raw)
+    assert tasks == [TODOS[0], {**old, "activeForm": old["content"]}]
+    assert validate_session_todos([old]) == []

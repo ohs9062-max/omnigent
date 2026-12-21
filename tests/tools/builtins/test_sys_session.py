@@ -335,6 +335,7 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
         "tail_items",
         "item_id",
         "older_than",
+        "user_only",
         "content_max_chars",
         "content_offset_chars",
     }
@@ -442,6 +443,15 @@ def test_history_retrieves_an_older_item_by_id(session_fixture: _Fixture) -> Non
             tool.invoke(json.dumps({"conversation_id": sid, **args}), session_fixture.ctx)
         )
 
+    prior = invoke(user_only=True, tail_items=1)
+    assert not prior["has_older"]
+    assert prior["items"][0]["content"] == "find the auth bug"
+    assert prior["next_older_than"] is None
+    key = prior["items"][0]["id"]
+    first = invoke(item_id=key, user_only=True, content_max_chars=5)["items"][0]
+    assert first["content"] == "find " and first["next_offset_chars"] == 5
+    rest = invoke(item_id=key, user_only=True, content_offset_chars=5)["items"][0]
+    assert rest["content"] == "the auth bug" and "next_offset_chars" not in rest
     latest = invoke(tail_items=1)
     assert latest["has_older"]
     older = invoke(older_than=latest["items"][0]["id"], tail_items=1)

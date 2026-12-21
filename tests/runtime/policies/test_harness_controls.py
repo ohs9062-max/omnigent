@@ -343,11 +343,12 @@ def _read_result(
     docs: str,
     *,
     failed: bool = False,
+    result: str = "document contents",
 ) -> None:
     harness_controls(
         {
             "type": "tool_result",
-            "data": {"result": "document contents", "is_error": failed},
+            "data": {"result": result, "is_error": failed},
             "request_data": {"name": name, "arguments": arguments, "cwd": "/repo"},
             "context": {"conversation_id": conv, "labels": {"omnigent.required_docs": docs}},
         }
@@ -395,3 +396,87 @@ def test_required_docs_gate_background_shell_only_and_needs_the_label() -> None:
     bg = {"command": "make train", "run_in_background": True}
     assert _call("conv_rd3", "Bash", bg, docs)["result"] == "DENY"
     assert _call("conv_rd4", "sys_session_create", {"agent_id": "a"}, None)["result"] == "ALLOW"
+
+
+def test_required_doc_needs_actual_read_content() -> None:
+    doc = "design/requirements.md"
+    conv = "conv_versioned_read"
+    for result in ('{"unchanged":true}', '{"error":"missing"}', '{"content":" "}'):
+        _read_result(conv, "sys_os_read", {"path": doc}, doc, result=result)
+        assert _call(conv, "sys_journal_write_plan", {}, doc)["result"] == "DENY"
+    _read_result(conv, "sys_os_read", {"path": doc}, doc, result='{"content":"design"}')
+    assert _call(conv, "sys_journal_write_plan", {}, doc)["result"] != "DENY"
+
+
+def test_document_shell_read_requires_success_and_correct_workdir() -> None:
+    doc = "design/requirements.md"
+    conv = "conv_doc_shell"
+    for result in ('{"exit_code":1,"stdout":"partial"}', '{"exit_code":0,"stdout":""}'):
+        _read_result(conv, "sys_os_shell", {"command": f"cat {doc}"}, doc, result=result)
+    args: dict[str, object] = {"cmd": "cat requirements.md", "workdir": "/other/design"}
+    _read_result(conv, "exec_command", args, doc)
+    assert _call(conv, "update_plan", {}, doc)["result"] == "DENY"
+    _read_result(conv, "exec_command", {**args, "workdir": "/repo/design"}, doc)
+    assert _call(conv, "update_plan", {}, doc)["result"] == "ALLOW"
+
+
+def test_sed_range_cannot_establish_reads_across_files() -> None:
+    doc = "design/requirements.md"
+    for name, key in (("exec_command", "cmd"), ("Bash", "command")):
+        conv = f"conv_range_{name}"
+        _read_result(conv, name, {key: f"sed -n 1p other.md {doc}"}, doc)
+        assert _call(conv, "update_plan", {}, doc)["result"] == "DENY"
+        _read_result(conv, name, {key: f"sed -n 1p {doc}"}, doc)
+        assert _call(conv, "update_plan", {}, doc)["result"] == "ALLOW"
+
+
+def test_document_evidence_tracks_only_changed_ranges_and_paths() -> None:
+    import hashlib
+
+    docs = "a.md,b.md"
+    state = {}
+    event = {
+        "type": "tool_result",
+        "data": {"result": "first"},
+        "request_data": {"name": "Read", "arguments": {"file_path": "a.md"}},
+        "context": {"conversation_id": "doc-digest", "labels": {"omnigent.required_docs": docs}},
+        "session_state": state,
+    }
+    (update,) = harness_controls(event)["state_updates"]
+    assert update["value"] == hashlib.sha256(b"first").hexdigest()
+    state[update["key"]] = update["value"]
+    assert not harness_controls(event).get("state_updates")
+    event["data"] = {"result": "second"}
+    (changed,) = harness_controls(event)["state_updates"]
+    assert changed["value"] != update["value"]
+    event["request_data"] = {"name": "Edit", "arguments": {"file_path": "b.md"}}
+    assert not harness_controls(event).get("state_updates")
+    event["request_data"] = {"name": "Edit", "arguments": {"file_path": "a.md"}}
+    (expired,) = harness_controls(event)["state_updates"]
+    assert expired["key"] == update["key"] and expired["value"] is False
+
+
+def test_multi_document_reads_need_evidence_for_each_file() -> None:
+    docs = "a.md,b.md"
+    conv = "multi_read"
+    for command in ("cat a.md b.md", "nl a.md b.md", "head a.md b.md"):
+        _read_result(conv, "Bash", {"command": command}, docs, result="only one body")
+        reason = _call(conv, "sys_journal_write_plan", {}, docs)["reason"]
+        assert "a.md" in reason and "b.md" in reason
+    _read_result(
+        conv,
+        "exec_command",
+        {"cmd": "head -n 4 a.md b.md"},
+        docs,
+        result="==> a.md <==\nfirst\n\n==> b.md <==\n",
+    )
+    reason = _call(conv, "sys_journal_write_plan", {}, docs)["reason"]
+    assert "a.md" not in reason and "b.md" in reason
+    _read_result(
+        conv,
+        "Bash",
+        {"command": "tail a.md b.md"},
+        docs,
+        result="==> a.md <==\nfirst\n\n==> b.md <==\nsecond\n",
+    )
+    assert _call(conv, "sys_journal_write_plan", {}, docs)["result"] == "ALLOW"

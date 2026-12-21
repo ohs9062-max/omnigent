@@ -2003,15 +2003,18 @@ async def test_claude_native_model_options_use_session_launch_catalog(
         first = await client.get(f"/v1/sessions/{conv_id}/claude-model-options")
         second = await client.get(f"/v1/sessions/{conv_id}/claude-model-options")
 
+    source = {"kind": "subscription", "label": "Subscription", "name": "claude"}
     expected = {
         "models": [
             {
+                "source": source,
                 "id": "opus",
                 "model": "system.ai.claude-opus-4-10",
                 "displayName": "Opus 4.10",
                 "isDefault": True,
             },
             {
+                "source": source,
                 "id": "haiku",
                 "model": "system.ai.claude-haiku-4-5",
                 "displayName": "Haiku 4.5",
@@ -2221,10 +2224,12 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     # rows are merged in — plus the config's launch pin appended as the
     # marked default: a Default launch on this shape passes it as --model,
     # so it is the row a Default launch truly runs.
+    source = {"kind": "subscription", "label": "Subscription", "name": "claude"}
     assert resolved.json() == {
         "models": [
-            {"id": "sonnet[1m]", "model": "claude-sonnet-5[1m]"},
+            {"id": "sonnet[1m]", "model": "claude-sonnet-5[1m]", "source": source},
             {
+                "source": source,
                 "id": "system.ai.claude-opus-4-10",
                 "model": "system.ai.claude-opus-4-10",
                 "displayName": "system.ai.claude-opus-4-10",

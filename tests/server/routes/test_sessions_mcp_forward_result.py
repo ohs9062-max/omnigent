@@ -450,3 +450,17 @@ def test_edge_strings_relay(text: str) -> None:
     assert json.loads(
         bytes(_mcp_ok_text_json_response(1, output_json).body).decode("utf-8")
     ) == _wrapped(text) | {"id": 1}
+
+
+@pytest.mark.parametrize("required", [False, True])
+async def test_document_result_parsing_only_for_sessions_with_required_docs(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, required: bool
+) -> None:
+    monkeypatch.setitem(globals(), "_TOOL", "sys_os_read")
+    monkeypatch.setitem(globals(), "_ARGUMENTS", {"path": "design.md"})
+    call = _Call(monkeypatch, db_uri, _spec())
+    if required:
+        call.store.set_labels(call.session_id, {"omnigent.required_docs": "design.md"})
+    _, payload = await call.run(_runner_reply(json.dumps({"content": "checked"})))
+    assert "result" in payload
+    assert call.parses == int(required)

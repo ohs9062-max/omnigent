@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any, TypeVar
 
@@ -36,6 +36,7 @@ from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
 from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.harness_controls import (
+    DOCUMENT_RESULT_TOOLS,
     REQUIRED_DOCS_LABEL_KEY,
     harness_controls_apply,
 )
@@ -143,12 +144,19 @@ _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
 # The harness control bundle, appended after the approval guards when the gate applies.
 _HARNESS_CONTROLS_SPEC = FunctionPolicySpec(
     name="__harness_controls",
-    on=[PhaseSelector(Phase.TOOL_CALL), PhaseSelector(Phase.TOOL_RESULT)],
+    # Only document readers and writers affect read evidence. A wildcard here forces
+    # the MCP relay to deserialize unrelated outputs even with no other policy.
+    on=[
+        PhaseSelector(Phase.TOOL_CALL),
+        *(PhaseSelector(Phase.TOOL_RESULT, name) for name in sorted(DOCUMENT_RESULT_TOOLS)),
+    ],
     function=FunctionRef(
         path="omnigent.policies.builtins.harness_controls.harness_controls",
         arguments=None,
     ),
 )
+
+_CALL_ONLY_CONTROLS = replace(_HARNESS_CONTROLS_SPEC, on=[PhaseSelector(Phase.TOOL_CALL)])
 
 # Asks before a shell starts an agent CLI itself, when worker token controls are on.
 _WORKER_ROUTING_SPEC = FunctionPolicySpec(
@@ -548,7 +556,7 @@ def any_policies_apply(
     :param policy_store: Session-scoped policy store; ``None`` means no DB
         policies are configured.
     :param phase: The evaluation phase, if known.
-    :param tool_name: The tool being called (for ``PHASE_TOOL_CALL`` events).
+    :param tool_name: The resolved name for tool call and tool result events.
     :param conversation: The conversation row when the caller holds one. For
         sub-agent conversations this lets the check see the CHILD spec's own
         guardrails (which :func:`build_policy_engine` enforces), so a bundle
@@ -571,6 +579,7 @@ def any_policies_apply(
         return True
     if (
         phase == Phase.TOOL_RESULT
+        and (tool_name is None or tool_name in DOCUMENT_RESULT_TOOLS)
         and conversation is not None
         and REQUIRED_DOCS_LABEL_KEY in (conversation.labels or {})
         and harness_controls_apply(conversation.labels)
@@ -881,7 +890,12 @@ def build_policy_engine(
         _root_row.labels if _root_row is not None else None,
     )
     if _controls:
-        required_specs = (*required_specs, _HARNESS_CONTROLS_SPEC)
+        # No document gate means no result payload is needed by this bundle.
+        has_docs = (conv is not None and (conv.labels or {}).get(REQUIRED_DOCS_LABEL_KEY)) or (
+            REQUIRED_DOCS_LABEL_KEY in label_defs
+        )
+        controls = _HARNESS_CONTROLS_SPEC if has_docs else _CALL_ONLY_CONTROLS
+        required_specs = (*required_specs, controls)
     if _controls and worker_token_controls_apply():
         required_specs = (*required_specs, _WORKER_ROUTING_SPEC)
     all_policy_specs.extend(required_specs)

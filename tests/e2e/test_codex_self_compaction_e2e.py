@@ -190,14 +190,19 @@ def test_native_codex_self_compaction_waits_for_turn_and_retains_context(
                     {
                         "tool_calls": [
                             {
-                                "name": "sys_session_compact",
+                                "name": name,
                                 "namespace": "mcp__omnigent",
-                                "arguments": "{}",
+                                "arguments": json.dumps(args),
                                 "call_id": call_id,
                             }
                         ]
                     }
-                    for call_id in ("compact-first", "compact-duplicate")
+                    for name, args, call_id in (
+                        ("sys_session_compact", {}, "compact-empty"),
+                        ("sys_journal_write_note", {"body": f"Evidence {fact}"}, "save-progress"),
+                        ("sys_session_compact", {}, "compact-first"),
+                        ("sys_session_compact", {}, "compact-duplicate"),
+                    )
                 ]
                 + [{"text": f"FINISHED_{marker}", "block": True, "gate": "final"}],
                 match=request_marker,
@@ -212,6 +217,9 @@ def test_native_codex_self_compaction_waits_for_turn_and_retains_context(
                     timeout_s=_TURN_TIMEOUT_S,
                 )
                 requests = get_mock_requests(mock_url)
+                assert "No work state in Omnigent" in captured_tool_result(
+                    requests, "compact-empty"
+                )
                 for call_id, duplicate in (("compact-first", False), ("compact-duplicate", True)):
                     output = captured_tool_result(requests, call_id)
                     content = json.loads(output.split("\nOutput:\n", 1)[-1])

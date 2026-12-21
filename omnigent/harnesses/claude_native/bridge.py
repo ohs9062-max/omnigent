@@ -6244,6 +6244,19 @@ def wait_for_input_ready(
     )
 
 
+def rollover_stop_revision(bridge_dir: Path) -> tuple[int, int] | None:
+    """Identify the idle hook generation before loading a rollover snapshot."""
+    path = bridge_dir / _STATE_FILE
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    state = _read_json_file(path)
+    if not isinstance(state, dict) or state.get("last_hook_event_name") != "Stop":
+        return None
+    return stat.st_ino, stat.st_mtime_ns
+
+
 @_serialize_bridge_injection
 def inject_slash_command(
     bridge_dir: Path,
@@ -6253,6 +6266,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    rollover_stop: tuple[int, int] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6280,6 +6294,8 @@ def inject_slash_command(
         dialog is polled for by its own title so a late render (~1.9s on a
         session with cached history) still gets its Enter, and so the Enter
         cannot answer a dialog that is not ours.
+    :param rollover_stop: For automatic /clear, the Stop revision before state retrieval.
+        Never reclaim the terminal, erase a draft or blindly submit in this mode.
     :param ready_timeout_s: Hard cap, in seconds, on waiting for the input box
         to render, e.g. ``9.0``. For a caller answering a request with its own
         deadline: a slow boot then fails the command in time instead of
@@ -6310,6 +6326,29 @@ def inject_slash_command(
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
+    if rollover_stop is not None:
+        if command != "/clear" or auto_confirm:
+            raise ValueError("rollover requires an unconfirmed /clear")
+
+        def check_composer(expected: str) -> None:
+            pane = _capture_pane(socket_path, tmux_target)
+            _raise_if_user_prompt_pending(bridge_dir, pane)
+            box = _composer_box(pane)
+            if (
+                not claude_pane_text_ready(pane)
+                or box is None
+                or not _composer_reads_clear(box)
+                or box.rows[0].strip() != f"{_CLAUDE_PROMPT_GLYPH} {expected}".rstrip()
+                or rollover_stop_revision(bridge_dir) != rollover_stop
+            ):
+                raise RuntimeError("Automatic rollover lost the idle composer")
+
+        check_composer("")
+        _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
+        time.sleep(_PASTE_SETTLE_S)
+        check_composer(command)
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+        return
     # Same reclaim-then-wait as inject_user_message: a surface left occupying
     # the composer would swallow the clearing keys and command, and a TUI that
     # has not mounted its input box yet would drop them.
@@ -9132,6 +9171,7 @@ def start_tool_relay(
     loop: asyncio.AbstractEventLoop,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
+    turn_handoff_pending: Callable[[], bool] | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
 ) -> ClaudeNativeToolRelay:
     """
@@ -9160,6 +9200,7 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
+    :param turn_handoff_pending: Whether the runner has a pending compact or child handoff.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -9191,6 +9232,7 @@ def start_tool_relay(
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
+        turn_handoff_pending=turn_handoff_pending,
         file_change_observer=file_change_observer,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
@@ -9529,6 +9571,7 @@ def _tool_relay_handler_factory(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
+    turn_handoff_pending: Callable[[], bool] | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
@@ -9545,6 +9588,7 @@ def _tool_relay_handler_factory(
         for each ``/hook/observe-tool`` payload, so the runner can record
         native file-mutating tool calls in the session's filesystem
         registry.
+    :param turn_handoff_pending: Whether the runner has a pending compact or child handoff.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
@@ -9883,6 +9927,17 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
+            # A handoff needs an idle turn. Leave completion state untouched
+            # until a real Stop after the handoff. Never trust a client-supplied flag.
+            event = payload.get("event")
+            if (
+                isinstance(event, dict)
+                and event.get("type") == "STOP_GATE"
+                and turn_handoff_pending is not None
+                and turn_handoff_pending()
+            ):
+                self._send_json({"result": "POLICY_ACTION_ALLOW"})
+                return
             self._proxy_parked_request(payload, "/policies/evaluate")
 
         def _handle_pi_extension_ui(self, payload: _JsonObject) -> None:

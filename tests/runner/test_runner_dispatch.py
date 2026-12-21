@@ -5425,6 +5425,9 @@ async def test_sys_session_send_reuses_existing_child_session(
     assert payload["conversation_id"] == "conv_existing"
     assert payload["status"] == "launching"
     assert "continued ok" not in payload["message"]
+    assert "yield silently" in payload["message"]
+    assert "sys_read_inbox once" in payload["message"]
+    assert "sys_cancel_task" in payload["message"]
     assert event_posts[0]["created_by"] == "bob@example.com"
     assert event_posts[0]["data"]["content"][0]["text"] == "continue"
     # The new turn's dispatch id is stamped on the child before its message
@@ -5435,6 +5438,16 @@ async def test_sys_session_send_reuses_existing_child_session(
     assert published[-1]["type"] == "session.child_session.updated"
     assert published[-1]["child"]["current_task_status"] == "launching"
     assert published[-1]["child"]["busy"] is False
+
+
+def _parent_budget_snapshot(request: httpx.Request, parent: str) -> httpx.Response | None:
+    """Serve the pre-dispatch budget lookup for a parent with no cost policy."""
+    if request.method == "GET":
+        if request.url.path == f"/v1/sessions/{parent}/policies":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == f"/v1/sessions/{parent}":
+            return httpx.Response(200, json={"id": parent})
+    return None
 
 
 @pytest.mark.asyncio
@@ -5454,6 +5467,11 @@ async def test_sys_session_send_named_child_retries_without_rejected_actor(
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         nonlocal delete_posts
+        if (
+            request.method == "GET"
+            and request.url.path == "/v1/sessions/conv_parent_retry/policies"
+        ):
+            return httpx.Response(200, json={"data": []})
         if request.method == "GET" and request.url.path == "/v1/sessions/conv_parent_retry":
             return httpx.Response(
                 200,
@@ -5626,6 +5644,8 @@ async def test_sys_session_send_model_lands_in_child_create_body(
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         """Serve fresh-create child lookup, create, and message POSTs."""
+        if response := _parent_budget_snapshot(request, "conv_parent_model"):
+            return response
         if (
             request.method == "GET"
             and request.url.path == "/v1/sessions/conv_parent_model/child_sessions"
@@ -6177,6 +6197,8 @@ async def _dispatch_model_send(
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         """Serve fresh-create child lookup, create, and message POSTs."""
+        if response := _parent_budget_snapshot(request, conv_id):
+            return response
         if (
             request.method == "GET"
             and request.url.path == f"/v1/sessions/{conv_id}/child_sessions"
@@ -6734,6 +6756,8 @@ async def test_sys_session_send_completion_drains_from_parent_inbox(
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         """Serve child-session create, lookup, and message POST requests."""
+        if response := _parent_budget_snapshot(request, "conv_parent_inbox"):
+            return response
         if (
             request.method == "GET"
             and request.url.path == "/v1/sessions/conv_parent_inbox/child_sessions"
@@ -6827,6 +6851,8 @@ async def test_subagent_inbox_cleanup_does_not_unregister_next_turn(
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         """Serve two sends to the same child and policy checks for drains."""
         nonlocal lookup_count
+        if response := _parent_budget_snapshot(request, parent_id):
+            return response
         if (
             request.method == "GET"
             and request.url.path == f"/v1/sessions/{parent_id}/child_sessions"
@@ -7484,6 +7510,8 @@ async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         """Serve the child create/message flow and cancellation event."""
+        if response := _parent_budget_snapshot(request, "conv_parent_cancel"):
+            return response
         if (
             request.method == "GET"
             and request.url.path == "/v1/sessions/conv_parent_cancel/child_sessions"
@@ -8586,7 +8614,11 @@ async def test_session_history_reads_verbatim_from_a_verified_handoff() -> None:
         "output": original,
     }
 
+    requested = False
+
     def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal requested
+        requested = True
         assert request.url.path == "/v1/sessions/child/items"
         selected = request.url.params.get("item_id")
         if selected is None:
@@ -8598,6 +8630,10 @@ async def test_session_history_reads_verbatim_from_a_verified_handoff() -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), base_url="http://server"
     ) as client:
+        short = {**payload, "output": "a" * 1501}
+        assert await _find_handoff_item(short, client) is None
+        assert not requested
+        assert short["output"] in _format_async_task_item(short, source_item_id=item_id)
         source_id = await _find_handoff_item(payload, client)
         assert source_id == item_id
         preview = _format_async_task_item(payload, source_item_id=source_id)
@@ -15687,6 +15723,11 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert len(event_posts) == 1
                 assert [entry.child_session_id for entry in reaped] == [child_id]
                 assert work.status == "failed"
+                # Wait for delivery while the notice is unread. Draining cancels a pending wake.
+                await poll_until_async(
+                    lambda: len(parent_wakes) == wakes_before_timeout + 1, timeout_s=5.0
+                )
+                assert "finished (failed)" in parent_wakes[-1]
                 notice = inbox.get_nowait()
                 assert notice["status"] == "failed"
                 assert "no turn start" in notice["output"]
@@ -15695,10 +15736,6 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert (
                     subagent_work.reap_stalled_subagent_launches(now=9000.0, timeout_s=180.0) == []
                 )
-                await poll_until_async(
-                    lambda: len(parent_wakes) == wakes_before_timeout + 1, timeout_s=5.0
-                )
-                assert "finished (failed)" in parent_wakes[-1]
                 response = await client.post(
                     f"/v1/sessions/{parent_id}/events",
                     json={
@@ -15731,14 +15768,14 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert subagent_work.get_subagent_work(child_id) is work
                 assert work.status == "completed"
                 assert not work.launch_timed_out
-                result = inbox.get_nowait()
-                assert result["status"] == "completed"
-                assert result["output"] == "Fresh merge result."
-                assert inbox.empty()
                 await poll_until_async(
                     lambda: len(parent_wakes) == wakes_before_timeout + 2, timeout_s=5.0
                 )
                 assert "finished (completed)" in parent_wakes[-1]
+                result = inbox.get_nowait()
+                assert result["status"] == "completed"
+                assert result["output"] == "Fresh merge result."
+                assert inbox.empty()
     finally:
         delivery_gate.set()
         await _await_bg_turn_task(child_id)
@@ -16763,3 +16800,56 @@ async def test_turn_opener_echo_survives_merged_and_queued_inputs(
     assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
     if delivery == "queued":
         assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_user_history_skips_nonhuman_pages_without_losing_cursor() -> None:
+    from omnigent.runner.tool_dispatch import _session_get_history_via_rest
+
+    cursor = "a" * 32
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.params)
+        assert request.url.path.endswith("/items")
+        assert request.url.params["type"] == "message"
+        if not request.url.params.get("after"):
+            rows = [
+                {
+                    "type": "message",
+                    "id": "b" * 32,
+                    "role": "assistant",
+                    "content": "report" * 5000,
+                },
+                {
+                    "type": "message",
+                    "id": cursor,
+                    "role": "user",
+                    "origin": "loop",
+                    "content": "notice",
+                },
+            ]
+            return httpx.Response(200, json={"data": rows, "has_more": True})
+        assert request.url.params["after"] == cursor
+        row = {
+            "id": "c" * 32,
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "원문\n"},
+                {"type": "input_text", "text": "  유지"},
+            ],
+        }
+        return httpx.Response(200, json={"data": [row], "has_more": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        args: dict[str, object] = {"conversation_id": "conv_target", "user_only": True}
+        page = json.loads(await _session_get_history_via_rest(args, client))
+        assert not page["items"] and page["next_older_than"] == cursor and len(calls) == 1
+        result = json.loads(
+            await _session_get_history_via_rest({**args, "older_than": cursor}, client)
+        )
+        assert result["items"][0]["content"] == "원문\n  유지"
+        assert not result["has_older"] and len(calls) == 2

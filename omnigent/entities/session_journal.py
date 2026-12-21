@@ -53,6 +53,20 @@ PLAN_SOURCES: tuple[str, ...] = ("agent", "workflow")
 IDEMPOTENCY_KEY_MAX_CHARS = 128
 # One page of a journal read; the agent's tool reads at most 100 entries at a time.
 JOURNAL_PAGE_MAX = 1000
+# Longer reasons stay in the journal and are fetched by step on demand.
+BLOCKER_INLINE_MAX_CHARS = 200
+
+
+def native_progress_hints(tasks: list[str]) -> list[str]:
+    """Use complete native hints only. A cut suffix can reverse a constraint."""
+    if len(tasks) > 3 or any(
+        not isinstance(task, str) or not task.strip() or len(task) > BLOCKER_INLINE_MAX_CHARS
+        for task in tasks
+    ):
+        return []
+    return tasks
+
+
 # A session's journal holds at most this many entries, run boundaries included.
 JOURNAL_MAX_ENTRIES = 10_000
 
@@ -308,7 +322,12 @@ def _check_acyclic(steps: list[dict[str, Any]]) -> None:
 
 
 def normalize_plan(
-    steps: object, *, name: object, source: str = "agent", description: object = None
+    steps: object,
+    *,
+    name: object,
+    source: str = "agent",
+    description: object = None,
+    goal_item_id: object = None,
 ) -> dict[str, Any]:
     """Check a plan's name and graph and return its content, without its version.
 
@@ -318,6 +337,7 @@ def normalize_plan(
         :data:`PLAN_MAX_RAW_BYTES` of JSON.
     :param name: The plan's goal in a few words, e.g. ``"Cut GET /orders p95
         by 20%"``: one line of at most :data:`PLAN_NAME_MAX_CHARS`.
+    :param goal_item_id: Optional session message identifying a distinct goal.
     :param source: Who drew it, one of :data:`PLAN_SOURCES`.
     :param description: A workflow planning chat's proposed workflow description,
         checked by :func:`normalize_description`; ``None`` for none.
@@ -351,6 +371,10 @@ def normalize_plan(
             )
     _check_acyclic(normalized)
     content: dict[str, Any] = {"name": plan_name, "source": source, "steps": normalized}
+    if goal_item_id is not None:
+        if not isinstance(goal_item_id, str) or not re.fullmatch(r"[0-9a-f]{32}", goal_item_id):
+            raise InvalidJournalEntryError("goal_item_id must be a user message ID")
+        content["goal_item_id"] = goal_item_id
     if description is not None:
         content["description"] = normalize_description(description)
     size = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -410,7 +434,7 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             raise InvalidJournalEntryError("a note has exactly one field, body")
         return normalize_note(content["body"])
     if kind == "plan":
-        unknown = set(content) - {"name", "source", "steps", "description"}
+        unknown = set(content) - {"name", "source", "steps", "description", "goal_item_id"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown plan fields: {', '.join(sorted(unknown))}")
         return normalize_plan(
@@ -418,6 +442,7 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             name=content.get("name"),
             source=content.get("source", "agent"),
             description=content.get("description"),
+            goal_item_id=content.get("goal_item_id"),
         )
     if kind in _DISPATCH_FIELDS:
         return normalize_dispatch(kind, content)

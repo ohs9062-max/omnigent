@@ -250,8 +250,9 @@ class _Parent:
     """One parent session that dispatches a ``researcher`` child and is woken when it finishes."""
 
     def __init__(self, label: str, run: str, mock_llm_server_url: str) -> None:
-        # Equal-length tokens: the mock serves the longest match, then the rightmost.
+        # The child also receives the parent prompt. Its selector must be longer.
         self.warm, self.parent, self.child = (f"wk{k}{label}{run}" for k in "WPC")
+        self.child += "-child"
         self.warmed = f"warm-{label}-{run}"
         self.woke = f"woke-and-read-{label}-{run}"
         self.result = f"child-result-{label}-{run}"

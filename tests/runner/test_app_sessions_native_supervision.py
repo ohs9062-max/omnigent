@@ -1084,6 +1084,7 @@ async def test_native_subagent_completion_wakes_idle_parent() -> None:
     wake_text = server_client.wake_posts[0]["data"]["content"][0]["text"]
     # Notice names the finished worker and steers the parent to drain the inbox.
     assert "sub-agent claude_code/auth finished (completed)" in wake_text
+    assert "unconfirmed idle" in wake_text
     assert "sys_read_inbox" in wake_text
 
 

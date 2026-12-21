@@ -340,6 +340,7 @@ class _Entry:
     held: bool = False
     uncertain: bool = False
     interrupted: bool = False
+    request_hook_seen: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
     last_delivery_stage: str = "server_queued"
@@ -802,7 +803,9 @@ def resolve(
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, unmatched_text: str | None = None
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -827,6 +830,8 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
 
     :param conversation_id: Conversation/session id the message was
         persisted on, e.g. ``"conv_abc123"``.
+    :param unmatched_text: When provided, allow positional resolution only for
+        a file-only echo with no unrelated text. None preserves legacy settlement.
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
@@ -851,6 +856,14 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         if oldest_id is None:
             return None
         entry = entries[oldest_id]
+        if unmatched_text is not None:
+            files = _attachment_count(entry.content)
+            if (
+                not files
+                or _content_text(entry.content).strip()
+                or _strip_generated_markers(unmatched_text, files).strip()
+            ):
+                return None
         if hold:
             entry.held = True
         else:
@@ -1004,6 +1017,7 @@ def resolve_matching_text(
     shell_command: bool = False,
     claude_commands: bool = False,
     report_ambiguity: bool = False,
+    prefer_verbatim: bool = False,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1030,6 +1044,8 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them; see :func:`_is_command_entry`.
+    :param prefer_verbatim: Resolve whitespace collisions by literal text without
+        settling earlier prompts that can still have their own echo.
     :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
         without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
@@ -1076,9 +1092,9 @@ def resolve_matching_text(
         interrupted = [entry.interrupted for _pid, entry in ordered]
         match_index = _first_match(texts, exact_needle, interrupted)
         match_method = "normalized_text"
+        marker_matches: list[int] = []
         if match_index is None:
             match_method = "attachment_normalized_text"
-            marker_matches: list[int] = []
             for index, (_pid, entry) in enumerate(ordered):
                 attachments = 0 if shell_command else _attachment_count(entry.content)
                 if attachments == 0 or not texts[index]:
@@ -1091,6 +1107,30 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
+        preserve_older = False
+        if prefer_verbatim and not shell_command and len(ordered) > 1:
+            # Different code blocks can collapse to the same text. A later
+            # exact echo does not imply the earlier block was dropped.
+            indices = (
+                marker_matches
+                if match_method == "attachment_normalized_text"
+                else [i for i, plain in enumerate(texts) if plain == exact_needle]
+            )
+            if len(indices) > 1:
+                exact = []
+                for index in indices:
+                    content = ordered[index][1].content
+                    echo = (
+                        _strip_generated_markers(text, _attachment_count(content))
+                        if match_method == "attachment_normalized_text"
+                        else text
+                    )
+                    if _content_text(content) == echo:
+                        exact.append(index)
+                literal = _prefer_live(exact, interrupted)
+                if literal is not None and not interrupted[literal]:
+                    preserve_older = literal != match_index
+                    match_index = literal
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
@@ -1109,7 +1149,9 @@ def resolve_matching_text(
         # a queue that overflowed after a rolled-back append never yields an
         # unbounded append downstream. The matched entry itself always drains.
         skipped_entries = (
-            [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
+            []
+            if shell_command or preserve_older
+            else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
@@ -1160,7 +1202,7 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
-def has_recent_web_input(conversation_id: str) -> bool:
+def has_recent_web_input(conversation_id: str, *, claim_prompt: str | None = None) -> bool:
     """
     Report whether a web prompt recorded within the TTL is still awaiting its mirror.
 
@@ -1170,6 +1212,8 @@ def has_recent_web_input(conversation_id: str) -> bool:
     exempt. Heartbeat renewal does not move this clock.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param claim_prompt: If supplied, claim one matching request hook exemption
+        atomically. This never drains the entry needed for transcript mirroring.
     :returns: ``True`` iff an entry whose record or hold time is within
         :data:`_TTL_S` is live and not cancelled by interrupting (see
         :func:`mark_interrupted`).
@@ -1177,10 +1221,20 @@ def has_recent_web_input(conversation_id: str) -> bool:
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
-        return any(
-            not entry.interrupted and now - _policy_clock(entry) <= _TTL_S
-            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
-        )
+        for _, entry in _active_entries(_pending.get(conversation_id, {}), now):
+            if entry.interrupted or now - _policy_clock(entry) > _TTL_S:
+                continue
+            if claim_prompt is None:
+                return True
+            if not claim_prompt or entry.request_hook_seen:
+                continue
+            body = _content_text(entry.content)
+            if body == claim_prompt or body == _strip_generated_markers(
+                claim_prompt, _attachment_count(entry.content)
+            ):
+                entry.request_hook_seen = True
+                return True
+        return False
 
 
 def _policy_clock(entry: _Entry) -> float:

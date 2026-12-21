@@ -982,3 +982,34 @@ def test_managed_window_respects_model_capacity(monkeypatch, cli, parent):
         )
         == capacity
     )
+
+
+def test_native_coordinator_guidance_is_scoped_to_managed_roots() -> None:
+    from omnigent.runner.native.orchestration import _coordinator_context_instructions
+
+    guidance = _coordinator_context_instructions(_worker_envelope(True, None))
+    assert guidance and "goal_item_id" in guidance and "if_unchanged" in guidance
+    assert "sys_session_create" in guidance and "sys_read_inbox" in guidance
+    assert "Load deferred tool schemas" in guidance and "sys_journal_read" in guidance
+    assert "sys_session_compact" in guidance
+    assert "sys_journal_write_note" in guidance and "sys_journal_read" in guidance
+    assert "needs_input" in guidance and "interactive" in guidance
+    assert _coordinator_context_instructions(_worker_envelope(True, "conv_root")) is None
+    assert _coordinator_context_instructions(_worker_envelope(False, None)) is None
+    assert _coordinator_context_instructions(_worker_envelope(None, None)) is None
+    assert _coordinator_context_instructions(None) is None
+
+
+def test_required_document_paths_only_in_managed_root_guidance() -> None:
+    from omnigent.policies.builtins.harness_controls import REQUIRED_DOCS_LABEL_KEY
+    from omnigent.runner.native.orchestration import _coordinator_context_instructions
+
+    root = _worker_envelope(True, None)
+    default = _coordinator_context_instructions(root)
+    assert default and "Required document paths" not in default
+    root.snapshot.labels[REQUIRED_DOCS_LABEL_KEY] = "./a.md, a.md, 문서/b.md"
+    guidance = _coordinator_context_instructions(root)
+    assert guidance and guidance.endswith('["a.md", "문서/b.md"]')
+    child = _worker_envelope(True, "parent")
+    child.snapshot.labels.update(root.snapshot.labels)
+    assert _coordinator_context_instructions(child) is None

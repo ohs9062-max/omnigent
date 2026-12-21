@@ -308,14 +308,49 @@ async def test_document_gate_uses_native_read_results_before_planning(
     )
     assert (await client.post(url, json=failed_read)).status_code == 200
     assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_DENY"
+    for response in (
+        {"type": "text", "file": {"content": "  "}},
+        {"success": False, "content": "permission denied"},
+        {"unchanged": True, "content": "cached"},
+        {"file": {"filePath": "/repo/design/requirements.md"}},
+    ):
+        empty = hook_payload_to_evaluation_request(
+            "PostToolUse", {**read, "tool_response": response}
+        )
+        assert (await client.post(url, json=empty)).status_code == 200
+        assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_DENY"
     success = hook_payload_to_evaluation_request(
-        "PostToolUse", {**read, "tool_response": "design requirements"}
+        "PostToolUse",
+        {**read, "tool_response": {"type": "text", "file": {"content": "design requirements"}}},
     )
+    assert success is not None
+    # Only the validated request name identifies the tool, even on the fast path.
+    success["event"]["data"]["name"] = "unrelated"
     assert (await client.post(url, json=success)).status_code == 200
     from omnigent.policies.builtins.harness_controls import _session_reads
 
     _session_reads.pop(session_id, None)
     assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_ALLOW"
+
+    for name, args in (
+        ("Edit", {"file_path": "/repo/design/requirements.md"}),
+        ("apply_patch", {"changes": [{"path": "/repo/design/requirements.md"}]}),
+        ("write_text_file", {"path": "/repo/design/requirements.md"}),
+        ("sys_os_write", {"path": "design/requirements.md"}),
+    ):
+        change = {"tool_name": name, "tool_input": args, "cwd": "/repo"}
+        failed = hook_payload_to_evaluation_request(
+            "PostToolUseFailure", {**change, "error": "disk full"}
+        )
+        assert (await client.post(url, json=failed)).status_code == 200
+        assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_ALLOW"
+        changed = hook_payload_to_evaluation_request(
+            "PostToolUse", {**change, "tool_response": {"success": True}}
+        )
+        assert (await client.post(url, json=changed)).status_code == 200
+        assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_DENY"
+        assert (await client.post(url, json=success)).status_code == 200
+        assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 def _patch_allow_cache(

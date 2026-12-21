@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import logging
@@ -35,6 +36,7 @@ import tempfile
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -82,6 +84,7 @@ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
+    compaction_checkpoint_error,
     execute_journal_tool,
     server_session_triggers_enabled,
     server_workflows_enabled,
@@ -147,6 +150,8 @@ from omnigent.tools.builtins.spawn import (
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _user_history_limit,
+    _user_history_page,
 )
 from omnigent.tools.builtins.sys_terminal import (
     SysTerminalCloseTool,
@@ -2773,11 +2778,9 @@ def _subagent_launching_message(agent: str, title: object, task_id: str) -> str:
     """
     return (
         f"[System: sub-agent {agent} title {title!r} launching as task "
-        f"{task_id}. Result will appear in your inbox; call sys_read_inbox to "
-        "check or sys_cancel_task to interrupt it. When it finishes, the "
-        "runtime posts a `[System: sub-agent ... finished ...]` wake notice "
-        "into this session; that notice comes from the runtime, not from a "
-        "person.]"
+        f"{task_id}. If only waiting, yield silently. On the runtime wake "
+        "`[System: sub-agent ... finished ...]`, call sys_read_inbox once. "
+        "Do not poll. Use sys_cancel_task to interrupt.]"
     )
 
 
@@ -3419,7 +3422,7 @@ async def _execute_subagent_tool(
     # On copy failure we surface the error to the parent and post no
     # event — but first undo the registrations made above so a failed
     # spawn doesn't leak a phantom child.
-    forwarded_message = await _with_original_request(
+    forwarded_message, revision = await _with_original_request(
         message, conversation_id, child_session_id, server_client=server_client
     )
     copy_result = await _build_subagent_message_content(
@@ -3474,8 +3477,7 @@ async def _execute_subagent_tool(
             return f"{error}\n{teardown_warning}"
         return error
 
-    if forwarded_message != message:
-        _original_request_sent.setdefault(conversation_id, set()).add(child_session_id)
+    _ack_requests(conversation_id, child_session_id, revision)
 
     # Return the structured handle mirrored from ``spawn.py``. The debug panel
     # parses this to discover child sessions in the sidebar.
@@ -3496,7 +3498,7 @@ async def _execute_subagent_tool(
 async def _send_with_original_request(
     child_id: str, message: str, *, conversation_id: str, **kwargs: Any
 ) -> str:
-    forwarded = await _with_original_request(
+    forwarded, revision = await _with_original_request(
         message, conversation_id, child_id, server_client=kwargs.get("server_client")
     )
     result = await _send_to_existing_session(
@@ -3507,7 +3509,7 @@ async def _send_with_original_request(
     except ValueError:
         handle = None
     if forwarded != message and isinstance(handle, dict) and "error" not in handle:
-        _original_request_sent.setdefault(conversation_id, set()).add(child_id)
+        _ack_requests(conversation_id, child_id, revision)
     return result
 
 
@@ -3903,80 +3905,37 @@ async def _tree_capped_cost_budget(
     return out
 
 
-# Children (per parent) that already received the block; runner memory only, no DB.
-_original_request_sent: dict[str, set[str]] = {}
+# An acknowledgement covers only the exact ordered prefix sent to this destination.
+# Eviction can repeat a handoff, but never suppress a new instruction.
+_RequestRevision = tuple[tuple[str, bytes], ...]
+_original_request_sent: OrderedDict[tuple[str, str], _RequestRevision] = OrderedDict()
 
 
-def _real_user_text(item: object) -> str | None:
-    """Return a history item's text when the user wrote it (see ``request_context``)."""
-    from omnigent.native.request_context import real_user_text
-
-    return real_user_text(item)
-
-
-def _memory_user_requests(parent_session_id: str) -> list[tuple[str, str, str]]:
-    """First and latest user messages from the runner's in-memory history (fallback only)."""
-    from omnigent.runner import app as _app
-
-    history = _app._session_histories_ref.get(parent_session_id) or []
-    positions = [pos for pos, item in enumerate(history) if _real_user_text(item) is not None]
-    if not positions:
-        return []
-    picked = [(positions[0], "Original user request")]
-    if positions[-1] != positions[0]:
-        picked.append((positions[-1], "Latest user request"))
-    out = []
-    for pos, label in picked:
-        raw_id = history[pos].get("id")
-        ref = raw_id if isinstance(raw_id, str) and raw_id else f"history[{pos}]"
-        out.append((label, ref, _real_user_text(history[pos]) or ""))
-    return out
+def _ack_requests(parent: str, child: str, revision: _RequestRevision) -> None:
+    if not revision:
+        return
+    key = (parent, child)
+    _original_request_sent[key] = revision
+    _original_request_sent.move_to_end(key)
+    if len(_original_request_sent) > 512:
+        _original_request_sent.popitem(last=False)
 
 
-async def _original_request_block(
-    parent_session_id: str,
-    max_chars: int | None = None,
-    *,
-    server_client: httpx.AsyncClient | None = None,
-) -> str:
-    """
-    Frame the parent's first (and, if different, latest) user-written message for a child.
+_PARENT_SCOPE = (
+    "\n\n[Worker: do only the task above. Honor constraints below. "
+    "Never infer permission to delegate from the parent's instructions.]"
+)
 
-    Read from the server's stored items, the state of record, which holds input typed into
-    a native TUI too; the runner's in-memory history is only the fallback when the server
-    cannot be read. Each message carries its item ID and a short sha256 so a verifier can
-    check the version; over-long text is truncated with a retrieval hint, never dropped.
 
-    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
-    :param max_chars: Cap for the whole block; ``""`` if even the refs/hashes/hints do not fit.
-    :param server_client: Client for the Omnigent server; ``None`` reads runner memory only.
-    :returns: The block to append to the message, or ``""`` when there is nothing to send.
-    """
-    from omnigent.native.request_context import fetch_user_requests, render_requests
+def _request_history_hint(parent_session_id: str) -> str:
+    return (
+        f"\n[Incomplete parent instructions. Check sys_session_get_history "
+        f"conversation_id={parent_session_id} user_only=true before acting.]"
+    )
 
-    picked: list[tuple[str, str, str]] = []
-    if server_client is not None:
-        try:
-            picked = await fetch_user_requests(server_client, parent_session_id)
-        except (httpx.HTTPError, ValueError, RuntimeError):  # RuntimeError: client closed
-            _logger.warning(
-                "original request of %s not read from the server; using runner memory",
-                parent_session_id,
-                exc_info=True,
-            )
-    if not picked:
-        picked = _memory_user_requests(parent_session_id)
-    if not picked:
-        _logger.warning("no user message to forward to a child of %s", parent_session_id)
-        return ""
-    block = render_requests(parent_session_id, picked, max_chars, source="parent session")
-    if not block:
-        _logger.warning(
-            "original request block omitted for a child of %s: refs/hints need more than %s chars",
-            parent_session_id,
-            max_chars,
-        )
-    return block
+
+class _RequestSpaceError(ValueError):
+    """The task leaves no space even for a reference to the parent instructions."""
 
 
 async def _with_original_request(
@@ -3986,30 +3945,72 @@ async def _with_original_request(
     *,
     server_client: httpx.AsyncClient | None = None,
     message_max_chars: int = LEGACY_SESSION_MESSAGE_MAX_CHARS,
-) -> str:
-    """
-    Append the original-request block, truncating it (never silently dropping it) to fit.
-
-    With ``child_session_id`` the block is attached only the first time this runner sends to
-    that child, so reused workers/verifiers get it once rather than on every message.
-
-    :param message: The parent-written message for the child.
-    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
-    :param child_session_id: The target child, e.g. ``"conv_child"``; ``None`` always attaches.
-    :param server_client: Client for the Omnigent server, the source of the user's words.
-    :param message_max_chars: Total message limit for the destination server.
-    :returns: ``message`` with the block, or unchanged when already sent or nothing fits.
-    """
-    if child_session_id is not None and child_session_id in _original_request_sent.get(
-        parent_session_id, ()
-    ):
-        return message
-    block = await _original_request_block(
-        parent_session_id,
-        message_max_chars - len(message),
-        server_client=server_client,
+) -> tuple[str, _RequestRevision]:
+    """Prepare a bounded handoff. The caller acknowledges the revision only on success."""
+    from omnigent.native.request_context import (
+        REQUEST_MAX_CHARS,
+        fetch_user_requests,
+        render_requests,
+        select_user_requests,
     )
-    return message + block
+
+    picked: list[tuple[str, str, str]] = []
+    gap = False
+    unavailable = False
+    if server_client is not None:
+        try:
+            picked, gap = await fetch_user_requests(server_client, parent_session_id)
+        except (httpx.HTTPError, ValueError, RuntimeError):
+            unavailable = True
+            _logger.warning("request history unavailable for %s", parent_session_id, exc_info=True)
+    if not picked and not gap:
+        from omnigent.runner import app as _app
+
+        history = _app._session_histories_ref.get(parent_session_id) or []
+        picked = select_user_requests(history)
+        # A partial local history cannot prove delivery of server-only terminal input.
+        gap = unavailable
+    if not picked and not gap:
+        return message, ()
+    revision = tuple((key, hashlib.sha256(text.encode()).digest()) for _, key, text in picked)
+    previous = _original_request_sent.get((parent_session_id, child_session_id or ""), ())
+    if previous and not gap and revision[: len(previous)] == previous:
+        picked = picked[len(previous) :]
+        if not picked:
+            return message, ()
+    message += _PARENT_SCOPE
+    budget = message_max_chars - len(message)
+    if child_session_id:
+        # Direct children receive native input events, not capped session_message
+        # events. Even a long existing task must retain the retrieval instruction.
+        budget = max(budget, len(_request_history_hint(parent_session_id)))
+    full = render_requests(parent_session_id, picked, source="parent session")
+    if (
+        not gap
+        and len(full) <= budget
+        and all(len(text) <= REQUEST_MAX_CHARS for _, _, text in picked)
+    ):
+        return message + full, revision
+    block = render_requests(parent_session_id, picked, budget, source="parent session")
+    if gap or not block:
+        hint = _request_history_hint(parent_session_id)
+        if len(hint) <= budget:
+            excerpt = render_requests(
+                parent_session_id, picked, budget - len(hint), source="parent session"
+            )
+            block = hint + (
+                excerpt
+                or render_requests(
+                    parent_session_id, picked[-1:], budget - len(hint), source="parent session"
+                )
+            )
+        else:
+            raise _RequestSpaceError(
+                f"Shorten the delegated task by at least {len(hint) - budget} characters "
+                "to retain the parent instruction reference. No message sent."
+            )
+        return message + block, ()
+    return message + block, ()
 
 
 async def _finalize_created_session(
@@ -4300,6 +4301,7 @@ async def _execute_session_create(
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
     headers: dict[str, str] = {}
+    initial_revision: _RequestRevision = ()
     if placement != "child":
         from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 
@@ -4311,6 +4313,15 @@ async def _execute_session_create(
             body["host_type"] = "managed"
             body.update(selection)
             if isinstance(message, str) and message:
+                try:
+                    initial_text, initial_revision = await _with_original_request(
+                        message,
+                        conversation_id,
+                        server_client=server_client,
+                        message_max_chars=SESSION_MESSAGE_MAX_CHARS,
+                    )
+                except _RequestSpaceError as exc:
+                    return json.dumps({"error": str(exc)})
                 body["initial_input"] = {
                     "type": "message",
                     "data": {
@@ -4318,9 +4329,7 @@ async def _execute_session_create(
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": await _with_original_request(
-                                    message, conversation_id, server_client=server_client
-                                ),
+                                "text": initial_text,
                             }
                         ],
                     },
@@ -4345,7 +4354,8 @@ async def _execute_session_create(
         long_first_task = (
             placement in ("same_host", "host")
             and isinstance(message, str)
-            and len(message) > LEGACY_SESSION_MESSAGE_MAX_CHARS
+            and len(message) + len(_PARENT_SCOPE) + len(_request_history_hint(conversation_id))
+            > LEGACY_SESSION_MESSAGE_MAX_CHARS
         )
         if (
             placement in ("managed", "host")
@@ -4442,6 +4452,14 @@ async def _execute_session_create(
         project_error = await _add_named_project(body, args, server_client, info_data, headers)
         if project_error is not None:
             return project_error
+        first_task = None
+        if placement in ("same_host", "host") and isinstance(message, str) and message:
+            first_task, initial_revision = await _with_original_request(
+                message,
+                conversation_id,
+                server_client=server_client,
+                message_max_chars=min(server_max_chars, SESSION_MESSAGE_MAX_CHARS),
+            )
         create_requested = True
 
         async def send_create() -> httpx.Response:
@@ -4527,15 +4545,9 @@ async def _execute_session_create(
                 _optional_string(data.get("project_id")), server_client
             ),
         }
-        if placement in ("same_host", "host") and isinstance(message, str) and message:
+        if first_task is not None:
             from omnigent.runner.session_message import execute_message_tool
 
-            first_task = await _with_original_request(
-                message,
-                conversation_id,
-                server_client=server_client,
-                message_max_chars=min(server_max_chars, SESSION_MESSAGE_MAX_CHARS),
-            )
             initial_message = json.loads(
                 await execute_message_tool(
                     {"session_id": data["id"], "message": first_task},
@@ -4545,11 +4557,13 @@ async def _execute_session_create(
             )
             handle["initial_message"] = initial_message
             if initial_message.get("error"):
+                initial_revision = ()
                 handle["status"] = "created_initial_message_failed"
                 handle["error"] = (
                     f"Session created, but its first task was refused or not confirmed "
                     f"({initial_message['error']}); {_UNCONFIRMED_FIRST_TASK_GUIDANCE}"
                 )
+        _ack_requests(conversation_id, data["id"], initial_revision)
         return json.dumps(handle)
     return await _finalize_created_session(
         data,
@@ -8875,7 +8889,11 @@ async def _session_get_history_via_rest(
     content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
     if isinstance(content_offset_chars, str):
         return content_offset_chars
+    user_only = args.get("user_only") is True
     params: dict[str, int | str] = {"limit": tail_items, "order": "desc"}
+    if user_only and not item_id:
+        params["limit"] = _user_history_limit(tail_items)
+        params["type"] = "message"
     if item_id:
         params["item_id"] = item_id
     elif older_than:
@@ -8900,6 +8918,15 @@ async def _session_get_history_via_rest(
     data: list[_JsonObject] = page.get("data", [])
     if item_id and (len(data) != 1 or data[0].get("id") != item_id):
         return json.dumps({"error": "item_not_found", "item_id": item_id})
+    if user_only:
+        return _user_history_page(
+            target_id,
+            list(reversed(data)),
+            has_more=not item_id and bool(page.get("has_more")),
+            tail_items=tail_items,
+            max_chars=content_max_chars,
+            offset_chars=content_offset_chars,
+        )
     # ``order="desc"`` returns newest-first; reverse to chronological so
     # the LLM reads top-to-bottom (matches the in-process peek).
     items: list[_JsonObject] = [
@@ -9391,7 +9418,18 @@ async def execute_tool(
             elif request_compaction is None:
                 output = json.dumps({"error": "sys_session_compact is unavailable on this runner"})
             else:
-                output = json.dumps(request_compaction(conversation_id))
+                checkpoint_error = None
+                if (
+                    resource_registry is not None
+                    and resource_registry.harness_controls_apply(conversation_id)
+                    and agent_spec is not None
+                    and agent_spec.tool_groups.journal
+                    and server_client is not None
+                ):
+                    checkpoint_error = await compaction_checkpoint_error(
+                        server_client, conversation_id
+                    )
+                output = checkpoint_error or json.dumps(request_compaction(conversation_id))
         elif tool_name == SysSessionRenameTool.name():
             output = await _rename_current_session_via_rest(
                 args,
@@ -11014,7 +11052,8 @@ def _truncate_inbox_output(
     head = text[:head_chars].rstrip()
     tail = text[-tail_chars:].lstrip()
     omitted = len(text) - len(head) - len(tail)
-    return f"{head}\n...[truncated {omitted} chars{hint}]...\n{tail}"
+    preview = f"{head}\n...[truncated {omitted} chars{hint}]...\n{tail}"
+    return text if source_item_id and len(preview) >= len(text) else preview
 
 
 def _format_async_task_item(payload: _JsonObject, *, source_item_id: str | None = None) -> str:
@@ -11341,6 +11380,13 @@ async def _find_handoff_item(
         or payload.get("status") != "completed"
         or not isinstance(output, str)
         or len(output) <= _HANDOFF_PREVIEW_HEAD_CHARS + _HANDOFF_PREVIEW_TAIL_CHARS
+    ):
+        return None
+    # Session item IDs are 32 hex characters. Include the retrieval marker
+    # in the comparison before paying for a transcript lookup.
+    if (
+        _truncate_inbox_output(output, source_session_id=child_id, source_item_id="0" * 32)
+        == output
     ):
         return None
     try:

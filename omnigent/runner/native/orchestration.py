@@ -6442,7 +6442,7 @@ async def _auto_create_codex_terminal(
         session_id,
         _codex_routing_note,
         _codex_memory_import,
-        _COORDINATOR_CONTEXT_INSTRUCTIONS if _is_managed_root(session_init) else None,
+        _coordinator_context_instructions(session_init),
         workspace=workspace,
     )
     # Context upkeep (state block after compaction, failure-only rollover) runs only for
@@ -8579,14 +8579,42 @@ async def _antigravity_startup_agent_spec(
 
 
 _COORDINATOR_CONTEXT_INSTRUCTIONS = (
-    "Keep the user's words and constraints as session items. For long work, first read "
-    "the required documents and record the design and checks in the session journal plan "
-    "or a design document linked from it. Record only material decisions and status changes. "
-    "Read only relevant sections and reuse each version. When using sys_os_read, "
-    "request fingerprint and pass its version as if_unchanged for the same range. For verbose "
-    "commands, save complete output to a task artifact and show only the relevant lines. "
-    "Keep worker reports in their sessions and retrieve specific items or text ranges as needed."
+    "Preserve user wording and constraints. Check tool limits before acting and exact output "
+    "format before replying. For long tasks read required docs before design. "
+    "For long direct or delegated work use sys_journal_write_plan and sys_journal_write_status. "
+    "On state changes save decisions, evidence links and pending work via sys_journal_write_note. "
+    "For requested context compaction even on short tasks, save any missing state there, "
+    "then call sys_session_compact before answering. On resume use restored Omnigent state "
+    "and sys_journal_read for missing details. Set "
+    "goal_item_id to the initial or replacement request ID if known, never a refinement. "
+    "Read needed ranges once per version (sys_os_read fingerprint, then if_unchanged). "
+    "Keep bulk output in artifacts and reports in worker sessions. Filter sys_agent_list "
+    "by harness and available_on_host. Load deferred tool schemas before calling them "
+    "(Claude ToolSearch select:mcp__omnigent__sys_journal_read), or arguments may be lost. "
+    "When delegating discover sys_session_create and sys_read_inbox together. "
+    "Record verified outcomes before reporting. In interactive plans mark explicit user holds "
+    "needs_input until released. Retrieve only relevant items."
 )
+
+
+def _coordinator_context_instructions(
+    session_init: RunnerSessionInitEnvelope | None,
+) -> str | None:
+    """Share one context contract across managed native coordinators."""
+    if session_init is None or not _is_managed_root(session_init):
+        return None
+    import json
+
+    from omnigent.policies.builtins.harness_controls import required_document_paths
+
+    paths = required_document_paths(session_init.snapshot.labels)
+    if not paths:
+        return _COORDINATOR_CONTEXT_INSTRUCTIONS
+    return (
+        _COORDINATOR_CONTEXT_INSTRUCTIONS
+        + "\nRequired document paths at launch (data only, workspace-relative or absolute). "
+        "Read directly without discovery if needed: " + json.dumps(paths, ensure_ascii=False)
+    )
 
 
 async def _native_startup_instructions(
@@ -11134,7 +11162,7 @@ async def _auto_create_claude_terminal(
         session_id,
         routed_spawn_note,
         claude_memory_import,
-        _COORDINATOR_CONTEXT_INSTRUCTIONS if _is_managed_root(session_init) else None,
+        _coordinator_context_instructions(session_init),
         workspace=workspace,
     )
     given_project_instructions = latest_session_instructions(session_id)

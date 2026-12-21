@@ -209,8 +209,10 @@ async def run_cold_resume_turn(
     session_id: str,
     prompt: str,
     config_overrides: Sequence[str] = (),
+    developer_instructions: str | None = None,
 ) -> ColdResumeTurn:
     """Preload ``thread_id`` from ``codex_home`` with real Codex and submit one turn."""
+    bridge_dir.chmod(0o700)  # Codex requires a private socket directory.
     provider = LoopbackResponsesProvider()
     provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
     provider_thread.start()
@@ -220,6 +222,7 @@ async def run_cold_resume_turn(
         codex_home=codex_home,
         env=clean_codex_env(child_home),
         config_overrides=[*loopback_provider_overrides(provider.base_url), *config_overrides],
+        developer_instructions=developer_instructions,
         cwd=workspace,
         bridge_dir=bridge_dir,
         pinned_model="mock-model",

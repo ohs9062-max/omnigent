@@ -240,6 +240,11 @@ def _decode_session_state(
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
+            # Recover an older saved task without changing incoming event validation.
+            if isinstance(raw_todos, list):
+                for task in raw_todos:
+                    if isinstance(task, dict) and "activeForm" not in task:
+                        task["activeForm"] = task.get("content")
             todos = validate_session_todos(raw_todos)
     return state, todos
 

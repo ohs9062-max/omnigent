@@ -510,6 +510,11 @@ class SessionJournalStore:
                 if previous is not None and (kind != "note" or starts_run)
                 else None
             )
+            if kind == "plan" and previous_content and not starts_run:
+                old_goal = previous_content.get("goal_item_id")
+                if old_goal is not None:
+                    fields.setdefault("goal_item_id", old_goal)
+                    starts_run = fields["goal_item_id"] != old_goal
             graph_revision = (
                 uuid.uuid4().hex
                 if starts_run
@@ -531,6 +536,7 @@ class SessionJournalStore:
                 run_started_text = encoded[1] if starts_run else None
             elif starts_run:
                 assert previous_content is not None
+                previous_content.pop("goal_item_id", None)
                 copied_plan_text, run_started_text = self._stored_contents(
                     [
                         {
@@ -1120,6 +1126,13 @@ class SessionJournalStore:
         :returns: One ``{step: entry}`` per plan, in order, e.g. the ``done``
             status of ``"tests"``; a step with no status yet is left out.
         """
+        return [statuses for _, statuses in self.plan_run_states(plans)]
+
+    def plan_run_states(
+        self, plans: Sequence[JournalEntry]
+    ) -> list[tuple[int | None, dict[str, JournalEntry]]]:
+        """Return each run boundary and its statuses from the same indexed lookups."""
+        starts: list[int | None] = []
         found: list[tuple[int, str, SqlSessionJournalEntry]] = []
         entries = SqlSessionJournalEntry
         with self._session("read_plan_step_statuses") as session:
@@ -1127,6 +1140,7 @@ class SessionJournalStore:
                 boundary = self._newest_kind_row(
                     session, plan.conversation_id, _PLAN_STATUS_KIND, before_position=plan.position
                 )
+                starts.append(boundary.position if boundary is not None else None)
                 next_position = session.execute(
                     _using(
                         select(entries.position)
@@ -1155,7 +1169,7 @@ class SessionJournalStore:
         statuses: list[dict[str, JournalEntry]] = [{} for _ in plans]
         for (index, step_id, _), entry in zip(found, decoded, strict=True):
             statuses[index][step_id] = entry
-        return statuses
+        return list(zip(starts, statuses, strict=True))
 
 
 # ── Deletion with the session ─────────────────────────

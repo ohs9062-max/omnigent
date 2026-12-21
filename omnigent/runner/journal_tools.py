@@ -41,6 +41,7 @@ from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
+    native_progress_hints,
     normalize_note,
     normalize_plan,
     normalize_status,
@@ -269,6 +270,42 @@ def _is_unrouted(response: httpx.Response) -> bool:
         return False
 
 
+async def compaction_checkpoint_error(
+    client: httpx.AsyncClient, conversation_id: str
+) -> str | None:
+    """Check the calling coordinator's durable state before queuing self-compaction."""
+    try:
+        response = await client.get(
+            _journal_url(conversation_id),
+            params={
+                "kind": "plan",
+                "order": "desc",
+                "limit": 1,
+                "include_step_status": "true",
+                "check_compaction": "true",
+            },
+            timeout=5.0,
+        )
+        if _is_unrouted(response) or (
+            response.status_code == 404 and "Workflows are disabled" in _server_message(response)
+        ):
+            return None
+        response.raise_for_status()
+        page = response.json()
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise ValueError("Invalid journal page")
+        if not isinstance(page.get("checkpoint_missing", False), bool):
+            raise ValueError("Invalid checkpoint flag")
+    except (httpx.HTTPError, ValueError):
+        return _error("Cannot check Omnigent journal. Compaction was not queued.")
+    if page.get("checkpoint_missing") is True:
+        return _error(
+            "No work state in Omnigent. Save current decisions, evidence and remaining work "
+            "with sys_journal_write_note before requesting compaction."
+        )
+    return None
+
+
 def _server_message(response: httpx.Response) -> str:
     """The server's error message, e.g. ``"invalid_entry: text is required…"``."""
     try:
@@ -294,6 +331,7 @@ def _refuses_plan_description(response: httpx.Response | str, body: dict[str, An
         isinstance(response, httpx.Response)
         and response.status_code == 400
         and "description" in body["content"]
+        and "goal_item_id" not in body["content"]
         and _server_message(response) == _PLAN_FIELDS_REFUSAL
     )
 
@@ -328,9 +366,14 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         content = normalize_status(args.get("status"), text=args.get("text"))
         return {"kind": "status", "content": content, "step": step}
     plan = normalize_plan(
-        args.get("steps"), name=args.get("name"), description=args.get("description")
+        args.get("steps"),
+        name=args.get("name"),
+        description=args.get("description"),
+        goal_item_id=args.get("goal_item_id"),
     )
     content = {"name": plan["name"], "steps": plan["steps"]}
+    if "goal_item_id" in plan:
+        content["goal_item_id"] = plan["goal_item_id"]
     if "description" in plan:
         content["description"] = plan["description"]
     body: dict[str, Any] = {"kind": "plan", "content": content, "step": None}
@@ -701,6 +744,8 @@ def _plan_change(plan: dict[str, Any], previous: dict[str, Any] | None) -> str:
         return f"{len(steps)} step{'' if len(steps) == 1 else 's'}: " + ", ".join(
             step["id"] for step in steps
         )
+    old_goal = previous.get("content", {}).get("goal_item_id")
+    new_goal = plan.get("content", {}).get("goal_item_id")
     before = {step["id"]: step for step in previous.get("content", {}).get("steps", [])}
     after = {step["id"]: step for step in steps}
     added = [step_id for step_id in after if step_id not in before]
@@ -713,6 +758,8 @@ def _plan_change(plan: dict[str, Any], previous: dict[str, Any] | None) -> str:
         for label, ids in (("added", added), ("removed", removed), ("changed", changed))
         if ids
     ]
+    if new_goal and old_goal != new_goal:
+        parts.insert(0, f"goal item {new_goal}")
     return "; ".join(parts) or "no change"
 
 
@@ -812,6 +859,8 @@ async def _read(
     for name, value in (("kind", kind), ("step", step), ("after", after)):
         if value is not None:
             params[name] = value
+    if kind == "plan" and limit == 1 and not after and not step:
+        params["include_step_status"] = "true"
     page = await _get(server_client, target, params)
     if isinstance(page, str):
         return page
@@ -825,6 +874,17 @@ async def _read(
                 "created_at": entry["created_at"],
                 "author": (entry.get("author") or {}).get("type"),
                 "steps": entry["content"].get("steps", []),
+                **{
+                    key: entry["content"][key]
+                    for key in (
+                        "goal_item_id",
+                        "description",
+                        "step_status",
+                        "step_progress",
+                        "step_blockers",
+                    )
+                    if key in entry["content"]
+                },
             }
             for entry in entries
         ]
@@ -847,9 +907,19 @@ async def _read(
         if has_more and kept
         else None
     )
+    native = page.get("native_progress")
+    hints = (
+        native_progress_hints(native)
+        if target == conversation_id
+        and params.get("include_step_status")
+        and not entries
+        and isinstance(native, list)
+        else []
+    )
     return json.dumps(
         {
             "entries": [item for _, item in reversed(kept)],
+            **({"unverified_native_progress": hints} if hints else {}),
             "page": {"has_more": has_more, "next_cursor": next_cursor},
         },
         ensure_ascii=False,

@@ -189,13 +189,21 @@ def test_full_context_auto_compacts_despite_user_setting(
         )
 
 
-@pytest.mark.parametrize("harness", ["claude-sdk", "claude-native"])
-@pytest.mark.parametrize("interrupt_before_compaction", [False, True], ids=["compact", "stop"])
+@pytest.mark.parametrize(
+    ("harness", "interrupt_before_compaction", "managed"),
+    [
+        pytest.param(harness, stop, False, id=f"{'stop' if stop else 'compact'}-{harness}")
+        for stop in (False, True)
+        for harness in ("claude-sdk", "claude-native")
+    ]
+    + [pytest.param("claude-native", False, True, id="managed-coordinator")],
+)
 def test_self_compaction_waits_for_turn_and_preserves_followup(
     tmp_path: Path,
     isolated_mock_llm_server_url: str,
     harness: str,
     interrupt_before_compaction: bool,
+    managed: bool,
 ) -> None:
     """Real MCP calls coalesce, settle behind queued input, and retain the summary."""
     mock_url = isolated_mock_llm_server_url
@@ -206,6 +214,7 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
     summary_marker = f"SUMMARY_{marker}"
     fact = "The vault code is amber-orchid-73."
     tool_name = "mcp__omnigent__sys_session_compact"
+    note_tool = "mcp__omnigent__sys_journal_write_note"
     configure_mock_llm(
         mock_url,
         [
@@ -225,7 +234,7 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
                 "tool_calls": [
                     {
                         "name": "ToolSearch",
-                        "arguments": json.dumps({"query": f"select:{tool_name}"}),
+                        "arguments": json.dumps({"query": f"select:{tool_name},{note_tool}"}),
                         "call_id": "load-compact-tool",
                     }
                 ]
@@ -241,6 +250,8 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
         for key, value in os.environ.items()
         if key in {"PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     }
+    if managed:
+        base_env["OMNIGENT_FEATURES"] = "harness_controls"
     runner_env = {
         "CLAUDE_CONFIG_DIR": str(claude_config),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -343,8 +354,13 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
         configure(
             request_marker,
             [
-                {"tool_calls": [{"name": tool_name, "arguments": "{}", "call_id": call_id}]}
-                for call_id in ("compact-first", "compact-duplicate")
+                {"tool_calls": [{"name": name, "arguments": json.dumps(args), "call_id": call_id}]}
+                for name, args, call_id in (
+                    (tool_name, {}, "compact-empty"),
+                    (note_tool, {"body": f"Evidence {fact}"}, "save-progress"),
+                    (tool_name, {}, "compact-first"),
+                    (tool_name, {}, "compact-duplicate"),
+                )
             ]
             + [{"text": f"FINISHED_{marker}", "block": True, "gate": "final"}],
         )
@@ -359,6 +375,7 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
                 timeout_s=_TURN_TIMEOUT_S,
             )
             requests = get_mock_requests(mock_url)
+            assert "No work state in Omnigent" in captured_tool_result(requests, "compact-empty")
             for call_id, duplicate in (("compact-first", False), ("compact-duplicate", True)):
                 result = json.JSONDecoder().raw_decode(captured_tool_result(requests, call_id))[0]
                 assert result["session_id"] == session_id
@@ -433,6 +450,12 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
                 == 1
             )
             assert summary_marker in json.dumps(recalled[-1])
+            if managed:
+                final_input = json.dumps(recalled[-1])
+                assert f"Note: Evidence {fact}" in final_input
+                assert "goal_item_id" in final_input
+                assert final_input.count("[Omnigent context after compaction") == 1
+                assert f"Remember this fact. {marker}" in final_input
             assert fact in json.dumps(recalled[-1])
             assert "w0x996" not in json.dumps(recalled[-1]), (
                 "the harness retained the warm assistant filler after compaction"

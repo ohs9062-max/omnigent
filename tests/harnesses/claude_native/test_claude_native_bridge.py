@@ -16911,7 +16911,7 @@ def _policy_retry_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return clock
 
 
-def _hook_relay(tmp_path, monkeypatch, client):
+def _hook_relay(tmp_path, monkeypatch, client, *, turn_handoff_pending=None):
     """Boot a relay wired with *client* for the hook-evaluate tests."""
     from omnigent.harnesses.pi_native import bridge as pi_native_bridge
 
@@ -16928,6 +16928,7 @@ def _hook_relay(tmp_path, monkeypatch, client):
         tools=[],
         tool_executor=_executor,
         loop=asyncio.get_running_loop(),
+        turn_handoff_pending=turn_handoff_pending,
         policy_client=client,  # type: ignore[arg-type]
         session_id="conv_hook_eval",
     )
@@ -19678,3 +19679,73 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
     assert not extended.get("isError")
     assert not covered.get("isError")
+
+
+@pytest.mark.asyncio
+async def test_relay_yields_only_queued_compact_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    denied = {"result": "POLICY_ACTION_DENY", "reason": "pending"}
+    policy = _ScriptedPolicyClient(denied)
+    queued = True
+    relay, folder = _hook_relay(tmp_path, monkeypatch, policy, turn_handoff_pending=lambda: queued)
+    stop = {"event": {"type": "STOP_GATE", "context": {"turn_handoff_pending": True}}}
+
+    async def evaluate(payload: dict[str, object]) -> object:
+        return json.loads(
+            await asyncio.to_thread(_relay_request_raw, folder, "/policies/evaluate", payload)
+        )
+
+    try:
+        assert await evaluate(stop) == {"result": "POLICY_ACTION_ALLOW"}
+        assert policy.bodies == []
+        assert await evaluate(_PRE_TOOL_USE_PAYLOAD) == denied
+        queued = False
+        assert await evaluate(stop) == denied
+        assert policy.bodies == [_PRE_TOOL_USE_PAYLOAD, stop]
+    finally:
+        relay.close()
+
+
+@pytest.mark.parametrize(
+    ("draft", "after", "changed", "expected"),
+    [
+        ("writing", "/clear", False, []),
+        ("", "/clear extra", False, ["/clear"]),
+        ("", "/clear", True, ["/clear"]),
+        ("", "/clear", False, ["/clear", "Enter"]),
+    ],
+)
+def test_automatic_rollover_never_erases_or_submits_a_user_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    draft: str,
+    after: str,
+    changed: bool,
+    expected: list[str],
+) -> None:
+    bridge = claude_native_bridge
+    write_tmux_target(
+        tmp_path, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="claude:0.0"
+    )
+    state = tmp_path / "state.json"
+    state.write_text('{"last_hook_event_name":"Stop"}')
+    revision = bridge.rollover_stop_revision(tmp_path)
+    assert revision is not None
+    sent: list[str] = []
+
+    def send(*args: str) -> None:
+        sent.append(args[-1])
+        if changed:
+            state.write_text('{"last_hook_event_name":"UserPromptSubmit"}')
+
+    monkeypatch.setattr(bridge, "_run_tmux", send)
+    monkeypatch.setattr(
+        bridge, "_capture_pane", lambda *_: _composer_pane(after if sent else draft)
+    )
+    if "Enter" in expected:
+        bridge.inject_slash_command(tmp_path, command="/clear", rollover_stop=revision)
+    else:
+        with pytest.raises(RuntimeError, match="lost the idle composer"):
+            bridge.inject_slash_command(tmp_path, command="/clear", rollover_stop=revision)
+    assert sent == expected

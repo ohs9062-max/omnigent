@@ -103,6 +103,7 @@ from omnigent.server.routes._sessions.helpers import (
     _forward_session_change_to_runner,
     _get_runner_client,
     _native_ask_gate_lock,
+    _native_coding_agent_for_session,
     _publish_policy_denied,
     _resolve_harness,
     _structured_ask_user_question,
@@ -1270,8 +1271,8 @@ def register_hooks_routes(
         # rule; the resolved name is written back to the container the engine
         # reads, so the guard and the gate agree on it.
         name_sources = schema.tool_name_sources
+        resolved_name: str | None = None
         if name_sources:
-            resolved_name: str | None = None
             for container_key, _field_path in name_sources:
                 if container_key == "data":
                     candidate = raw_data.get("name") if isinstance(raw_data, dict) else None
@@ -1323,22 +1324,20 @@ def register_hooks_routes(
                 f"Session {session_id!r} not found.",
                 code=ErrorCode.NOT_FOUND,
             )
-        # Dedup the native request-phase gate. A native session's
-        # ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` here for *every*
-        # prompt, but a web-UI prompt was already gated server-side by
-        # ``_evaluate_input_policy`` at POST /events (before injection, so no
-        # TUI freeze). Re-gating it here would double-prompt the human. A
-        # web-UI prompt in flight has a ``pending_inputs`` entry (recorded at
-        # dispatch, drained when the forwarder mirrors it back); a prompt
-        # typed directly in the TUI has none and never hit POST /events, so it
-        # is gated here — the hook is its only request-phase gate. The signal
-        # is "is a web prompt in flight", not text correlation (the native
-        # transcript gives no reliable id channel — see ``pending_inputs``).
-        if phase == Phase.REQUEST and pending_inputs.has_recent_web_input(session_id):
-            return Response(
-                content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
-                media_type="application/json",
-            )
+        # Only the matching web prompt has already passed POST /events.
+        # An unrelated terminal prompt relies on this hook as its sole gate.
+        if phase == Phase.REQUEST:
+            prompt = None
+            if conv.root_conversation_id == conv.id and harness_controls_apply(conv.labels):
+                native = _native_coding_agent_for_session(conv)
+                if native and native.harness in {"claude-native", "codex-native"}:
+                    text = data if isinstance(data, str) else data.get("text")
+                    prompt = text if isinstance(text, str) else ""
+            if pending_inputs.has_recent_web_input(session_id, claim_prompt=prompt):
+                return Response(
+                    content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
+                    media_type="application/json",
+                )
         # A native harness calls this hook once per tool call. Keep the
         # synchronous store reads below off the event loop shared by all sessions.
         agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
@@ -1376,7 +1375,7 @@ def register_hooks_routes(
             default_policies=_caps.default_policies,
             policy_store=policy_store,
             phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
+            tool_name=resolved_name,
             # A sub-agent conversation's own guardrails live on the CHILD
             # spec inside this bundle; without the row the check would
             # fast-path skip a bundle whose only policies are child-declared.

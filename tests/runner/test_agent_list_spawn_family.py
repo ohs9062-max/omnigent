@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
 
@@ -227,6 +228,15 @@ def _user(text: str, item_id: str | None = None) -> dict[str, Any]:
     }
 
 
+async def _block(
+    parent: str, cap: int = 8000, *, server_client: httpx.AsyncClient | None = None
+) -> str:
+    text, _ = await tool_dispatch._with_original_request(
+        "", parent, server_client=server_client, message_max_chars=cap
+    )
+    return text
+
+
 @pytest.mark.asyncio
 async def test_original_request_block_has_first_and_latest_real_user_messages(
     monkeypatch: pytest.MonkeyPatch,
@@ -241,12 +251,12 @@ async def test_original_request_block_has_first_and_latest_real_user_messages(
             {"type": "message", "role": "assistant", "content": "ok"},
         ],
     )
-    block = await tool_dispatch._original_request_block("conv_parent")
+    block = await _block("conv_parent")
     sha = hashlib.sha256(b"fix the bug").hexdigest()[:12]
-    assert block == (
+    assert block == tool_dispatch._PARENT_SCOPE + (
         "\n\n[Original user request (parent session conv_parent, item item_1, "
         f"sha256 {hashlib.sha256(b'old').hexdigest()[:12]}) — verbatim]\nold"
-        "\n\n[Latest user request (parent session conv_parent, item item_2, "
+        "\n\n[Latest user request (item item_2, "
         f"sha256 {sha}) — verbatim]\nfix the bug"
     )
 
@@ -256,13 +266,10 @@ async def test_original_request_block_caps_long_text_and_points_at_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("x" * 4500)])
-    block = await tool_dispatch._original_request_block("conv_parent")
+    block = await _block("conv_parent")
     assert "item history[0], sha256 " in block
-    assert "x" * 4000 in block and "x" * 4001 not in block
-    assert (
-        "[truncated 500 chars — read with sys_session_get_history conversation_id=conv_parent"
-        in block
-    )
+    assert block.count("x") == 4000 and block.endswith("x" * 2000)
+    assert "[truncated 500 chars — sys_session_get_history conversation_id=conv_parent" in block
 
 
 @pytest.mark.asyncio
@@ -270,8 +277,8 @@ async def test_original_request_block_omitted_without_user_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("[System: wake]"), {"type": "message", "role": "assistant"}])
-    assert await tool_dispatch._original_request_block("conv_parent") == ""
-    assert await tool_dispatch._original_request_block("conv_unknown") == ""
+    assert await _block("conv_parent") == ""
+    assert await _block("conv_unknown") == ""
 
 
 @pytest.mark.asyncio
@@ -279,7 +286,7 @@ async def test_managed_initial_input_and_config_path_first_message_carry_origina
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("fix the bug", "item_2")])
-    block = await tool_dispatch._original_request_block("conv_parent")
+    block = await _block("conv_parent")
     seen: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -359,7 +366,8 @@ async def test_independent_worker_first_task_includes_request_from_db(placement:
         )
     assert result.get("initial_message") == {"queued": True}, result
     assert len(posted_message) == 1
-    assert posted_message[0].startswith(work)
+    assert posted_message[0].startswith(work + tool_dispatch._PARENT_SCOPE)
+    assert "Never infer permission to delegate" in posted_message[0]
     assert "item request_1" in posted_message[0] and posted_message[0].endswith("fix the bug")
     assert len(posted_message[0]) <= 32_000
 
@@ -369,22 +377,26 @@ async def test_original_request_block_truncates_to_fit_cap_instead_of_dropping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("a" * 3000, "item_1"), _user("b" * 3000, "item_2")])
-    full = await tool_dispatch._original_request_block("conv_parent")
+    full = await _block("conv_parent")
     cap = 2500
-    block = await tool_dispatch._original_request_block("conv_parent", cap)
+    block = await _block("conv_parent", cap)
     assert 0 < len(block) <= cap < len(full)
     assert "item_1" in block and "item_2" in block and "sha256 " in block
     assert block.count("sys_session_get_history conversation_id=conv_parent") == 2
 
 
 @pytest.mark.asyncio
-async def test_original_request_block_omitted_with_warning_only_when_refs_do_not_fit(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_original_request_refuses_send_when_refs_do_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("a" * 3000, "item_1")])
-    with caplog.at_level("WARNING"):
-        assert await tool_dispatch._original_request_block("conv_parent", 50) == ""
-    assert "omitted" in caplog.text
+    with pytest.raises(tool_dispatch._RequestSpaceError, match="No message sent"):
+        await _block("conv_parent", 50)
+    message = "x" * tool_dispatch.LEGACY_SESSION_MESSAGE_MAX_CHARS
+    forwarded, revision = await tool_dispatch._with_original_request(message, "conv_parent", "kid")
+    assert forwarded.startswith(message + tool_dispatch._PARENT_SCOPE)
+    assert "conversation_id=conv_parent user_only=true" in forwarded
+    assert not revision
 
 
 @pytest.mark.asyncio
@@ -394,7 +406,7 @@ async def test_with_original_request_keeps_message_plus_block_under_message_cap(
     _history(monkeypatch, [_user("x" * 4000, "item_1")])
     cap = tool_dispatch.LEGACY_SESSION_MESSAGE_MAX_CHARS
     message = "m" * (cap - 1500)
-    out = await tool_dispatch._with_original_request(message, "conv_parent")
+    out, _ = await tool_dispatch._with_original_request(message, "conv_parent")
     assert out.startswith(message) and len(out) > len(message) and len(out) <= cap
 
 
@@ -403,11 +415,11 @@ async def test_with_original_request_attaches_once_per_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("fix the bug", "item_1")])
-    monkeypatch.setattr(tool_dispatch, "_original_request_sent", {})
-    first = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid")
-    tool_dispatch._original_request_sent.setdefault("conv_parent", set()).add("conv_kid")
-    again = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid")
-    other = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid2")
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", OrderedDict())
+    first, revision = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid")
+    tool_dispatch._ack_requests("conv_parent", "conv_kid", revision)
+    again, _ = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid")
+    other, _ = await tool_dispatch._with_original_request("go", "conv_parent", "conv_kid2")
     assert "fix the bug" in first and again == "go" and "fix the bug" in other
 
 
@@ -416,7 +428,7 @@ async def test_send_to_existing_child_attaches_block_first_time_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("fix the bug", "item_1")])
-    monkeypatch.setattr(tool_dispatch, "_original_request_sent", {})
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", OrderedDict())
     sent: list[str] = []
 
     async def fake_send(child_id: str, text: str, **_kw: Any) -> str:
@@ -444,7 +456,7 @@ async def test_failed_send_does_not_mark_original_request_delivered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _history(monkeypatch, [_user("original", "item_1")])
-    monkeypatch.setattr(tool_dispatch, "_original_request_sent", {})
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", OrderedDict())
     sent: list[str] = []
 
     async def fake_send(child_id: str, message: str, **kwargs: Any) -> str:
@@ -492,7 +504,7 @@ async def test_original_request_block_reads_the_server_record_not_runner_memory(
         _user("push까지 해", "msg_4"),
     ]
     async with httpx.AsyncClient(transport=_items_server(items), base_url="http://s") as client:
-        block = await tool_dispatch._original_request_block("conv_parent", server_client=client)
+        block = await _block("conv_parent", server_client=client)
     assert "item msg_1" in block and "코디네이터 문맥 관리를 구현하라" in block
     assert "item msg_4" in block and "push까지 해" in block
     assert "task-notification" not in block and "Caveat" not in block
@@ -508,5 +520,79 @@ async def test_original_request_block_falls_back_to_memory_when_server_fails(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(503)), base_url="http://s"
     ) as client:
-        block = await tool_dispatch._original_request_block("conv_parent", server_client=client)
-    assert "from memory" in block
+        block, revision = await tool_dispatch._with_original_request(
+            "go", "conv_parent", server_client=client
+        )
+    assert "from memory" in block and "Incomplete parent instructions" in block
+    assert not revision
+
+
+@pytest.mark.asyncio
+@pytest.mark.server_user_requests
+async def test_handoff_keeps_intermediate_ban_and_only_acknowledges_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", OrderedDict())
+    items = [_user("goal", "u1"), _user("배포 금지", "u2"), _user("continue", "u3")]
+    sent: list[str] = []
+
+    async def send(child_id: str, text: str, **kwargs: Any) -> str:
+        sent.append(text)
+        return '{"error":"refused"}' if len(sent) == 2 else '{"status":"queued"}'
+
+    monkeypatch.setattr(tool_dispatch, "_send_to_existing_session", send)
+    async with httpx.AsyncClient(transport=_items_server(items), base_url="http://s") as client:
+
+        async def deliver() -> None:
+            await tool_dispatch._send_with_original_request(
+                "child", "go", conversation_id="conv_parent", server_client=client
+            )
+
+        await deliver()
+        items.append(_user("continue", "u4"))
+        await deliver()
+        await deliver()
+        await deliver()
+        items[-1] = _user("stop", "u4")
+        await deliver()
+    assert sent[0].index("goal") < sent[0].index("배포 금지") < sent[0].index("continue")
+    assert sent[1] == sent[2] and "item u4" in sent[2] and "item u3" not in sent[2]
+    assert sent[3] == "go"
+    assert "stop" in sent[4] and "배포 금지" in sent[4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.server_user_requests
+async def test_excerpt_is_not_acknowledged_as_full_delivery() -> None:
+    items = [_user("X" * 2000, "a" * 32)]
+    async with httpx.AsyncClient(transport=_items_server(items), base_url="http://s") as client:
+        block, revision = await tool_dispatch._with_original_request(
+            "go", "conv_parent", server_client=client, message_max_chars=500
+        )
+    assert "truncated" in block and len(block) <= 500
+    assert not revision
+
+
+@pytest.mark.asyncio
+@pytest.mark.server_user_requests
+@pytest.mark.parametrize("placement", ["same_host", "managed"])
+async def test_no_empty_session_created_if_parent_reference_cannot_fit(placement: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_message_max_chars": 32_000})
+        assert request.url.path == "/v1/sessions/conv_parent/items"
+        return httpx.Response(200, json={"data": [_user("original", "req")]})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = await tool_dispatch.execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": "worker", "placement": placement, "message": "m" * 32_000}
+            ),
+            server_client=client,
+            conversation_id="conv_parent",
+        )
+    assert "Shorten" in json.loads(result)["error"]

@@ -11108,6 +11108,7 @@ def _build_evaluation_context(
       ``tool_name = name``.
     - ``TOOL_RESULT``: ``content = {"result": result_str}``, plus
       ``"is_error": True`` when the producer reported the call failed,
+      ``result_was_structured`` for non-string results,
       ``tool_name`` from ``request_data.name``,
       ``request_data`` from the event's ``request_data`` field.
     - ``REQUEST`` / ``RESPONSE``: ``content = str(data)``.
@@ -11178,6 +11179,10 @@ def _build_evaluation_context(
         result_content: dict[str, Any] = {
             "result": tool_result if isinstance(tool_result, str) else json.dumps(tool_result),
         }
+        # Keep the string contract while distinguishing native envelopes from
+        # literal JSON read out of a document.
+        if not isinstance(tool_result, str):
+            result_content["result_was_structured"] = True
         if structured_data.get("is_error") is True:
             result_content["is_error"] = True
         return EvaluationContext(

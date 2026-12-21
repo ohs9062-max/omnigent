@@ -15,6 +15,7 @@ from typing import Any, TypeAlias
 
 import httpx
 
+from omnigent.entities.session_journal import BLOCKER_INLINE_MAX_CHARS, native_progress_hints
 from omnigent.util.http_retry import wait_out_rate_limits
 
 _logger = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ _NOT_USER_PREFIXES = (
 )
 _ITEMS_SCAN = 100
 _NOTES_KEPT = 3
-_NOTE_CHARS = 300
+_NATIVE_HEADER = "Native tasks (unverified; check current goal before continuing):"
 
 
 def real_user_text(item: object) -> str | None:
@@ -48,7 +49,12 @@ def real_user_text(item: object) -> str | None:
     """
     if not isinstance(item, dict) or item.get("type") not in (None, "message"):
         return None
-    if item.get("role") != "user" or item.get("is_meta"):
+    if (
+        item.get("role") != "user"
+        or item.get("is_meta")
+        or item.get("subagent_return_id")
+        or item.get("origin")
+    ):
         return None
     content = item.get("content")
     if isinstance(content, str):
@@ -63,7 +69,9 @@ def real_user_text(item: object) -> str | None:
         )
     else:
         return None
-    if not text.strip() or text.lstrip().startswith(_NOT_USER_PREFIXES):
+    if not text.strip() or (
+        not item.get("user_authored") and text.lstrip().startswith(_NOT_USER_PREFIXES)
+    ):
         return None
     return text
 
@@ -71,63 +79,83 @@ def real_user_text(item: object) -> str | None:
 async def _items_page(
     client: httpx.AsyncClient, session_id: str, order: str
 ) -> tuple[list[_Json], bool]:
+    # One overlap row distinguishes two full pages from an unknown middle.
+    limit = _ITEMS_SCAN + int(order == "asc")
     # Short budget: this runs on the spawn and SessionStart paths, which must not stall.
     resp = await wait_out_rate_limits(
         lambda: client.get(
             f"/v1/sessions/{session_id}/items",
-            params={"type": "message", "order": order, "limit": _ITEMS_SCAN},
+            params={"type": "message", "order": order, "limit": limit},
             timeout=10.0,
         ),
         budget_s=10.0,
     )
     resp.raise_for_status()
     page = resp.json()
-    data = page.get("data")
+    data = page.get("data") if isinstance(page, dict) else None
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError("invalid session message page")
-    return data, bool(page.get("has_more", len(data) >= _ITEMS_SCAN))
+    return data, bool(page.get("has_more", len(data) >= limit))
+
+
+def select_user_requests(items: list[_Json]) -> list[tuple[str, str, str]]:
+    """Keep distinct user events in chronological order, including intervening constraints."""
+    picked = [
+        ("Earlier user request", str(item.get("id") or f"history[{pos}]"), text)
+        for pos, item in enumerate(items)
+        if (text := real_user_text(item)) is not None
+    ]
+    if picked:
+        picked[0] = ("Original user request", *picked[0][1:])
+    if len(picked) > 1:
+        picked[-1] = ("Latest user request", *picked[-1][1:])
+    return picked
 
 
 async def fetch_user_requests(
-    client: httpx.AsyncClient, session_id: str, *, latest: int = 1
-) -> list[tuple[str, str, str]]:
-    """
-    The session's first and latest user-written messages, oldest first.
-
-    :param client: Server client whose base URL is the Omnigent server.
-    :param session_id: Session to read, e.g. ``"conv_abc123"``.
-    :param latest: How many of the most recent user messages to add after the first.
-    :returns: ``(label, item_id, text)`` triples, e.g.
-        ``[("Original user request", "msg_1", "fix it")]``; empty when there is none.
-    :raises httpx.HTTPError: When the server cannot be read.
-    """
-    items, more = await _items_page(client, session_id, "asc")
-    first = next(
-        (
-            (str(item.get("id")), text)
-            for item in items
-            if (text := real_user_text(item)) is not None
-        ),
-        None,
-    )
-    if first is None:
-        return []
-    recent: list[tuple[str, str]] = []
+    client: httpx.AsyncClient, session_id: str, *, goal_id: str | None = None
+) -> tuple[list[tuple[str, str, str]], bool]:
+    """Read two bounded pages at most, plus a missing active goal by ID."""
+    items, more = await _items_page(client, session_id, "desc")
+    items.reverse()
     if more:
-        items, _ = await _items_page(client, session_id, "desc")
-    else:
-        items.reverse()
-    for item in items:
-        text = real_user_text(item)
-        if text is None:
-            continue
-        if str(item.get("id")) == first[0] or len(recent) >= latest:
-            break
-        recent.append((str(item.get("id")), text))
-    picked = [("Original user request", *first)]
-    labels = ["Latest user request"] + ["Earlier user request"] * max(0, latest - 1)
-    picked += [(label, *pair) for label, pair in zip(labels, recent, strict=False)][::-1]
-    return picked
+        first_page, _ = await _items_page(client, session_id, "asc")
+        seen = {item["id"] for item in first_page if item.get("id")}
+        more = not any(item.get("id") in seen for item in items)
+        if (
+            more
+            and goal_id
+            and goal_id not in seen
+            and not any(item.get("id") == goal_id for item in items)
+        ):
+            # The goal can be in the unscanned middle. Older servers may ignore item_id.
+            try:
+                response = await wait_out_rate_limits(
+                    lambda: client.get(
+                        f"/v1/sessions/{session_id}/items",
+                        params={"item_id": goal_id, "limit": 1},
+                        timeout=5.0,
+                    ),
+                    budget_s=5.0,
+                )
+                response.raise_for_status()
+                page = response.json()
+                rows = page.get("data") if isinstance(page, dict) else None
+                if (
+                    isinstance(rows, list)
+                    and len(rows) == 1
+                    and isinstance(rows[0], dict)
+                    and rows[0].get("id") == goal_id
+                ):
+                    first_page = [*first_page, rows[0]]
+            except (httpx.HTTPError, ValueError):
+                _logger.warning("active goal unavailable for %s", session_id)
+        items = first_page + [item for item in items if item.get("id") not in seen]
+    picked = select_user_requests(items)
+    if more:
+        # The last visible user event may precede newer instructions in the gap.
+        picked = [("Visible user request", key, text) for _, key, text in picked]
+    return picked, more
 
 
 def render_requests(
@@ -149,17 +177,25 @@ def render_requests(
     :param source: How the header names the session, e.g. ``"parent session"``.
     :returns: The block, or ``""`` when nothing is picked or even the headers do not fit.
     """
+    # Coordinator restore already names the session in its preamble.
+    prefix = f"{source} {session_id}, " if source != "session" else ""
     parts = [
         (
-            f"\n\n[{label} ({source} {session_id}, item {item_id}, "
+            f"\n\n[{label} ({prefix if index == 0 else ''}item {item_id}, "
             f"sha256 {hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}) — verbatim]\n",
             item_id,
             text,
         )
-        for label, item_id, text in picked
+        for index, (label, item_id, text) in enumerate(picked)
     ]
     if not parts:
         return ""
+
+    def marker(item_id: str, missing: int) -> str:
+        return (
+            f"\n[truncated {missing} chars — sys_session_get_history "
+            f"conversation_id={session_id} item_id={item_id}]\n"
+        )
 
     def render(takes: list[int]) -> str:
         out = []
@@ -168,27 +204,34 @@ def render_requests(
             if take < len(text):
                 body = (
                     text[: (take + 1) // 2]
-                    + (
-                        f"\n[truncated {len(text) - take} chars — sys_session_get_history "
-                        f"conversation_id={session_id} item_id={item_id}]\n"
-                    )
+                    + marker(item_id, len(text) - take)
                     + text[len(text) - take // 2 :]
                 )
             out.append(header + body)
+        # Native clients trim the outer message, including pasted blocks.
+        # Keep significant final whitespace inside the budgeted frame.
+        if parts[-1][2][-1:].isspace():
+            out.append("\n[End of user instructions]")
         return "".join(out)
 
     takes = [min(len(text), REQUEST_MAX_CHARS) for _, _, text in parts]
     block = render(takes)
     if max_chars is None or len(block) <= max_chars:
         return block
-    floor = len(render([0] * len(parts)))
+    # A short instruction costs less than its truncation marker.
+    fitted = [
+        take
+        if take == len(text) and take <= 32 + len(marker(item_id, take - 32))
+        else min(take, 32)
+        for take, (_, item_id, text) in zip(takes, parts, strict=True)
+    ]
+    floor = len(render(fitted))
     if floor > max_chars:
         return ""
     remaining = max_chars - floor
-    fitted: list[int] = []
     for idx, take in enumerate(takes):
-        share = min(take, remaining // (len(takes) - idx))
-        fitted.append(share)
+        share = min(take - fitted[idx], remaining // (len(takes) - idx))
+        fitted[idx] += share
         remaining -= share
     block = render(fitted)
     while len(block) > max_chars and any(fitted):  # digit-width slack in the markers
@@ -200,7 +243,7 @@ def render_requests(
 
 async def _journal(
     client: httpx.AsyncClient, session_id: str, kind: str, limit: int
-) -> list[_Json]:
+) -> tuple[list[_Json], list[str]]:
     resp = await wait_out_rate_limits(
         lambda: client.get(
             f"/v1/sessions/{session_id}/journal",
@@ -215,50 +258,102 @@ async def _journal(
         budget_s=10.0,
     )
     resp.raise_for_status()
-    data = resp.json().get("data")
-    return [entry for entry in data if isinstance(entry, dict)] if isinstance(data, list) else []
+    page = resp.json()
+    data = page.get("data") if isinstance(page, dict) else None
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise ValueError("invalid journal page")
+    progress = page.get("native_progress")
+    return data, native_progress_hints(progress) if isinstance(progress, list) else []
 
 
-async def fetch_work_state(client: httpx.AsyncClient, session_id: str) -> str:
+async def fetch_work_state(
+    client: httpx.AsyncClient, session_id: str, *, allow_native: bool = True
+) -> tuple[str, str | None]:
     """
     The session's current plan with each step's latest status, and its latest notes.
 
     :param client: Server client whose base URL is the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
-    :returns: Plain lines, or ``""`` when the journal holds no plan and no note.
+    :param allow_native: Include unverified native progress hints outside rollover.
+    :returns: State lines and the current goal item ID, if set.
     :raises httpx.HTTPError: When the server cannot be read.
     """
+    entries, goal = await _work_entries(client, session_id, allow_native=allow_native)
+    return "\n".join(entries), goal
+
+
+async def _work_entries(
+    client: httpx.AsyncClient, session_id: str, *, allow_native: bool
+) -> tuple[list[str], str | None]:
+    """Preserve entry boundaries, including multiline conditions in decisions."""
+    goal_id = None
     lines: list[str] = []
-    plans = await _journal(client, session_id, "plan", 1)
+    other_steps: list[str] = []
+    plans, native = await _journal(client, session_id, "plan", 1)
+    if allow_native and not plans and native:
+        lines.append(_NATIVE_HEADER + "".join(f"\n- {task}" for task in native))
     plan = plans[0].get("content") if plans else None
+    start = plan.get("run_start_position") if isinstance(plan, dict) else None
     if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+        blockers = plan.get("step_blockers")
+        if not isinstance(blockers, dict):
+            blockers = {}
+        progress = plan.get("step_progress")
+        if not isinstance(progress, dict):
+            progress = {}
         status = plan.get("step_status")
         if not isinstance(status, dict):
             # Older servers do not attach run-scoped statuses. Ignore rows
             # from before the selected plan rather than restoring stale progress.
             status = {}
             position = plans[0].get("position")
-            for entry in await _journal(client, session_id, "status", 100):
+            entries, _ = await _journal(client, session_id, "status", 100)
+            for entry in entries:
                 if isinstance(position, int) and entry.get("position", -1) <= position:
                     break
                 step = entry.get("step")
                 content = entry.get("content")
                 if isinstance(step, str) and step not in status and isinstance(content, dict):
                     status[step] = str(content.get("status") or "")
+                    if status[step] in ("needs_input", "failed"):
+                        blockers[step] = content.get("text")
+                    elif status[step] == "started":
+                        progress[step] = content.get("text")
         lines.append(f"Plan: {plan.get('name') or ''}".rstrip())
+        if isinstance(goal := plan.get("goal_item_id"), str) and goal:
+            goal_id = goal
+            lines.append(f"Goal item: {goal}")
         for step in plan["steps"]:
             if isinstance(step, dict):
                 step_id = str(step.get("id"))
-                lines.append(
-                    f"- {step_id} [{status.get(step_id) or 'pending'}] {step.get('name') or ''}"
-                )
-    notes = await _journal(client, session_id, "note", _NOTES_KEPT)
-    for entry in reversed(notes):
+                current = status.get(step_id) or "pending"
+                target = lines if current in ("started", "needs_input", "failed") else other_steps
+                line = f"- {step_id} [{current}] {step.get('name') or ''}"
+                if current == "started":
+                    detail = progress.get(step_id)
+                    if isinstance(detail, str) and 0 < len(detail) <= BLOCKER_INLINE_MAX_CHARS:
+                        line += f" — {detail}"
+                    elif step_id in progress and detail != "":
+                        line += f" — sys_journal_read kind=status step={step_id}"
+                if current in ("needs_input", "failed"):
+                    reason = blockers.get(step_id)
+                    line += (
+                        f" — {reason}"
+                        if isinstance(reason, str) and 0 < len(reason) <= BLOCKER_INLINE_MAX_CHARS
+                        else f" — sys_journal_read kind=status step={step_id}"
+                    )
+                target.append(line)
+    notes, _ = await _journal(client, session_id, "note", _NOTES_KEPT)
+    for entry in notes:
+        if isinstance(start, int) and entry.get("position", -1) <= start:
+            break
+        if plans and entry.get("scheduled_task_run_id") != plans[0].get("scheduled_task_run_id"):
+            continue
         content = entry.get("content")
         body = content.get("body") if isinstance(content, dict) else None
         if isinstance(body, str) and body.strip():
-            lines.append(f"Note: {body.strip()[:_NOTE_CHARS]}")
-    return "\n".join(lines)
+            lines.append(f"Note: {body.strip()}")
+    return lines + other_steps, goal_id
 
 
 async def build_context_state_block(
@@ -273,36 +368,37 @@ async def build_context_state_block(
     :param max_chars: Cap for the whole block.
     :returns: The block, or ``""`` when the server cannot be read or holds nothing to keep.
     """
+    warning = ""
     try:
-        state = await fetch_work_state(client, session_id)
-        items, more = await _items_page(client, session_id, "desc")
-        if more:
-            first_page, _ = await _items_page(client, session_id, "asc")
-            seen = {item.get("id") for item in first_page if item.get("id")}
-            more = not any(item.get("id") in seen for item in items)
-            items = first_page + [item for item in reversed(items) if item.get("id") not in seen]
-        else:
-            items.reverse()
-        requests = [
-            (str(item.get("id")), text)
-            for item in items
-            if (text := real_user_text(item)) is not None
-        ]
-        picked = [("Earlier user request", key, text) for key, text in requests]
-        if picked:
-            picked[0] = ("Original user request", *requests[0])
-        if len(picked) > 1:
-            picked[-1] = ("Latest user request", *requests[-1])
+        entries, goal_id = await _work_entries(
+            client, session_id, allow_native=reason != "rollover"
+        )
     except (httpx.HTTPError, ValueError):
-        _logger.warning("context state for %s not read", session_id, exc_info=True)
+        _logger.warning("journal for %s not read", session_id, exc_info=True)
+        if reason == "rollover":
+            return ""
+        entries, goal_id = [], None
+        warning = "\n[Work state unavailable. Check sys_journal_read before acting.]"
+    try:
+        picked, more = await fetch_user_requests(
+            client, session_id, goal_id=None if reason == "rollover" else goal_id
+        )
+    except (httpx.HTTPError, ValueError):
+        _logger.warning("requests for %s not read", session_id, exc_info=True)
+        if not entries or reason == "rollover":
+            return ""
+        picked, more = [], True
+    if goal_id and not any(key == goal_id for _, key, _ in picked):
+        more = True
+    state = "\n".join(entries)
+    if not state and not picked and not more:
         return ""
-    if not state and not picked:
-        return ""
+    if not state and not warning and reason != "rollover":
+        warning = "\n[No saved work state. Check relevant session history before resuming work.]"
     head = (
-        f"[Omnigent context after {reason}: the user's own words and the journal state, "
-        "from the session record. User excerpts are verbatim. Retrieve a specific item "
-        "with item_id or page back with older_than using "
-        f"sys_session_get_history conversation_id={session_id}.]"
+        f"[Omnigent context after {reason}. Read omitted instructions before acting: "
+        f"sys_session_get_history conversation_id={session_id} with item_id or user_only=true.]"
+        + warning
     )
     room = max_chars - len(head)
     if room <= 0:
@@ -310,31 +406,89 @@ async def build_context_state_block(
     tail = f"\n\n[Work state]\n{state}" if state else ""
     # Keep the request IDs and excerpts visible even when a journal plan is large.
     tail_room = room // 3 if picked else room
+    complete = ""
     if reason == "rollover":
         tail_room = room
+    elif (
+        picked
+        and not more
+        and sum(len(text) for _, _, text in picked) <= room
+        and all(len(text) <= REQUEST_MAX_CHARS for _, _, text in picked)
+    ):
+        # Never trade an instruction for extra journal text.
+        complete = render_requests(session_id, picked)
+        tail_room = max(tail_room, room - len(complete))
     if len(tail) > tail_room:
         if reason == "rollover":
             return ""
         marker = "\n[more work state: sys_journal_read]"
-        tail = tail[: tail_room - len(marker)] + marker if tail_room > len(marker) else ""
+        # Never leave a decision prefix without the qualifying text that follows.
+        tail = "\n[Work state]"
+        omitted_note = False
+        for entry in entries:
+            is_note = entry.startswith("Note: ")
+            if is_note and omitted_note:
+                continue
+            if len(tail) + 1 + len(entry) + len(marker) > tail_room:
+                # A superseded note must not appear to be the newest decision.
+                # Later step statuses are still useful without the bulky notes.
+                if entry.startswith(_NATIVE_HEADER):
+                    marker = "\n[native tasks: sys_journal_read kind=plan limit=1]"
+                    if len(entries) > 1:
+                        marker += "\n[decisions: sys_journal_read kind=note]"
+                    continue
+                if is_note:
+                    omitted_note = True
+                    continue
+                break
+            tail += "\n" + entry
+        if tail == "\n[Work state]":
+            tail = ""
+        tail = tail + marker if tail_room >= len(marker) else ""
     budget = room - len(tail)
     if reason == "rollover" and (not picked or more or not state):
         return ""
+    short_head = f"[Omnigent context after {reason}. Session {session_id}.]" + warning
+    if complete and len(complete) <= budget:
+        return short_head + complete + tail
     rendered = render_requests(session_id, picked, budget)
     if reason == "rollover":
-        if not rendered or any(text not in rendered for _, _, text in picked):
+        if (
+            not rendered
+            or any(len(text) > REQUEST_MAX_CHARS for _, _, text in picked)
+            or rendered != render_requests(session_id, picked)
+        ):
             return ""
-    elif picked and (not rendered or more):
-        # Preserve the original and newest instructions when the full list cannot fit.
-        marker = "\n[Earlier instructions are available in the session history. "
-        marker += "Before acting, retrieve missing instructions that could govern the next action."
-        priority = picked[:1] + picked[max(1, len(picked) - 2) :]
-        omitted = picked[1 : max(1, len(picked) - 2)]
-        refs = ", ".join(key for _, key, _ in omitted)
-        if refs and len(refs) <= budget // 5:
-            marker += f" Known omitted item IDs: {refs}."
-        marker += "]"
+        return short_head + rendered + tail
+    if more or (picked and not rendered):
+        # Preserve all visible requests when possible. A gap can hide the active goal.
+        marker = "\n[Incomplete history. Retrieve missing instructions before acting.]"
         if budget <= len(marker):
             return ""
-        rendered = marker + render_requests(session_id, priority, budget - len(marker))
+        if not picked:
+            return head + marker + tail
+        focus = {picked[-1][1], goal_id or picked[0][1]}
+        for subset in (
+            picked,
+            [
+                item
+                for item in picked
+                if item[1] in focus or item == picked[0] or item in picked[-2:]
+            ],
+            [item for item in picked if item[1] in focus or item == picked[0]],
+            [item for item in picked if item[1] in focus],
+            picked[-1:],
+        ):
+            kept = {key for _, key, _ in subset}
+            refs = ", ".join(key for _, key, _ in picked if key not in kept)
+            notice = marker
+            if refs and len(refs) <= budget // 5:
+                notice += f" Known omitted item IDs: {refs}."
+            rendered = render_requests(session_id, subset, budget - len(notice))
+            if not rendered and notice != marker:
+                notice = marker
+                rendered = render_requests(session_id, subset, budget - len(marker))
+            if rendered:
+                return head + notice + rendered + tail
+        return ""
     return head + rendered + tail

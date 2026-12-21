@@ -207,3 +207,58 @@ def test_session_history_raised_content_limit_recovers_full_child_response_e2e(
     raised_text = outputs["call_raised_history"]["items"][-1]["text"]
     assert default_text == long_child_text[:2000] + " [truncated]"
     assert raised_text == long_child_text
+
+
+def test_runner_pages_user_text_without_inserting_markers(
+    http_client: httpx.Client,
+    live_runner_id: str,
+    mock_llm_server_url: str,
+) -> None:
+    """Read a literal marker through two separate runner turns using its returned cursor."""
+    uid = uuid.uuid4().hex[:6]
+    model = f"mock-history-original-{uid}"
+    agent = register_inline_agent(
+        http_client,
+        name=f"history-original-{uid}",
+        harness="openai-agents",
+        model=model,
+        profile="",
+        prompt="Follow the scripted tool calls.",
+        mock_llm_base_url=f"{mock_llm_server_url}/v1",
+    )
+    sid = create_runner_bound_session(http_client, agent_name=agent, runner_id=live_runner_id)
+    prefix = "원문 [truncated]"
+    original = prefix + "\n  보류 🚀"
+    args: dict[str, object] = {
+        "conversation_id": sid,
+        "user_only": True,
+        "tail_items": 1,
+        "content_max_chars": len(prefix),
+    }
+    reset_mock_llm(mock_llm_server_url)
+    for index, message in enumerate((original, "Read the remaining original text.")):
+        call = _tool_call("sys_session_get_history", args, f"call_page_{index}")
+        configure_mock_llm(
+            mock_llm_server_url,
+            [{"tool_calls": [call]}, {"text": f"PAGE_{index}_READ"}],
+            key=model,
+        )
+        response = send_user_message_to_session(http_client, session_id=sid, content=message)
+        body = poll_session_until_terminal(
+            http_client, session_id=sid, response_id=response, timeout=120
+        )
+        assert body["status"] == "completed", body.get("error")
+        output = next(
+            item["output"]
+            for item in get_output_items(body, "function_call_output")
+            if item["call_id"] == call["call_id"]
+        )
+        (row,) = json.loads(output)["items"]
+        if index == 0:
+            assert row["content"] == prefix
+            assert row["next_offset_chars"] == len(prefix)
+            args.update(item_id=row["id"], content_offset_chars=row["next_offset_chars"])
+        else:
+            assert row["id"] == args["item_id"]
+            assert prefix + row["content"] == original
+            assert "next_offset_chars" not in row

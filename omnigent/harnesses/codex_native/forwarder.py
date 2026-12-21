@@ -59,6 +59,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_effort,
     read_codex_config_model,
     read_mcp_startup,
+    record_acknowledged_turn_id,
     record_child_usage_baseline,
     settle_pending_mcp_startup,
     update_active_turn_id,
@@ -294,6 +295,8 @@ _CHILD_MODEL_SOURCE_RANK: dict[_ChildModelSource, int] = {
 # Bounds the inline Codex reads that link an unregistered thread to the parent.
 _CODEX_THREAD_LINEAGE_READ_TIMEOUT_SECONDS = 5.0
 _CODEX_THREAD_LINEAGE_MAX_DEPTH = 4
+_ROLLOVER_START_TIMEOUT_SECONDS = 30.0
+_ROLLOVER_READ_TIMEOUT_SECONDS = 5.0
 _PLAN_IMPLEMENTATION_QUESTION_ID = "plan_implementation"
 _PLAN_IMPLEMENTATION_TITLE = "Implement this plan?"
 _PLAN_IMPLEMENTATION_YES = "Yes, implement this plan"
@@ -5833,7 +5836,12 @@ async def _handle_terminal_turn_boundary_inner(
                 and forwarder_state.compaction_status_posted == "in_progress"
             ):
                 await _post_compaction_status(
-                    client, session_id, "completed", forwarder_state=forwarder_state
+                    client,
+                    session_id,
+                    "failed"
+                    if terminal.edge and terminal.edge.status == "failed"
+                    else "completed",
+                    forwarder_state=forwarder_state,
                 )
             await _maybe_persist_interrupted_partial_text(
                 client,
@@ -5939,6 +5947,46 @@ async def _handle_terminal_turn_boundary_inner(
         await usage_coalescer.flush()
 
 
+async def _reconcile_rollover_turn(
+    client: CodexAppServerClient,
+    bridge_dir: Path,
+    sent: CodexNativeBridgeState,
+    text: str,
+) -> bool:
+    """Adopt only the live recovery turn after a lost acknowledgement. Never resend."""
+    if read_bridge_state(bridge_dir) != sent:
+        return False
+    async with asyncio.timeout(_ROLLOVER_READ_TIMEOUT_SECONDS):
+        response = await client.request(
+            "thread/read", {"threadId": sent.thread_id, "includeTurns": True}
+        )
+    result = response.get("result")
+    thread = result.get("thread") if isinstance(result, dict) else None
+    if not isinstance(thread, dict) or thread.get("id") != sent.thread_id:
+        return False
+    turns = thread.get("turns")
+    if not isinstance(turns, list) or len(turns) != 1 or not isinstance(turns[0], dict):
+        return False
+    turn = turns[0]
+    turn_id = turn.get("id")
+    items = turn.get("items")
+    if (
+        not isinstance(status := turn.get("status"), str)
+        or status not in _CODEX_ACTIVE_TURN_STATUSES
+        or not isinstance(turn_id, str)
+        or not turn_id
+        or not isinstance(items, list)
+    ):
+        return False
+    inputs = [i for i in items if isinstance(i, dict) and i.get("type") == "userMessage"]
+    return (
+        len(inputs) == 1
+        and _user_message_text(inputs[0]) == text
+        and not _user_message_has_file_content(inputs[0])
+        and record_acknowledged_turn_id(bridge_dir, sent, turn_id)
+    )
+
+
 async def _recover_failed_compaction(
     client: httpx.AsyncClient,
     codex_client: CodexAppServerClient,
@@ -5951,7 +5999,6 @@ async def _recover_failed_compaction(
     """Resume only an idle managed thread whose compaction exhausted the context."""
     from omnigent.native.context_upkeep import (
         ROLLOVER_COOLDOWN_S,
-        drop_context_state,
         read_compact_window,
     )
     from omnigent.native.request_context import build_context_state_block
@@ -5973,29 +6020,61 @@ async def _recover_failed_compaction(
     now = asyncio.get_running_loop().time()
     if state.last_rollover_at is not None and now - state.last_rollover_at < ROLLOVER_COOLDOWN_S:
         return
-    state.last_rollover_at = now
-    drop_context_state(bridge_dir)
-    block = await build_context_state_block(client, session_id, reason="rollover")
-    if not block or read_bridge_state(bridge_dir) != bridge:
+    if read_bridge_state(bridge_dir) != bridge:
         return
+    block = await build_context_state_block(client, session_id, reason="rollover")
+    if (
+        not block
+        or read_bridge_state(bridge_dir) != bridge
+        or read_compact_window(bridge_dir) is None
+    ):
+        return
+    # Only an attempted thread/start consumes the cooldown. Other hooks
+    # own their prepared snapshots.
+    state.last_rollover_at = asyncio.get_running_loop().time()
     try:
-        response = await codex_client.request(
-            "thread/start", {"model": state.model, "sessionStartSource": "clear"}
-        )
+        async with asyncio.timeout(_ROLLOVER_START_TIMEOUT_SECONDS):
+            response = await codex_client.request(
+                "thread/start", {"model": state.model, "sessionStartSource": "clear"}
+            )
         result = response.get("result")
         thread = result.get("thread") if isinstance(result, dict) else None
         new_id = thread.get("id") if isinstance(thread, dict) else None
         if not isinstance(new_id, str) or not new_id or new_id == bridge.thread_id:
             return
         update_thread_id(bridge_dir, new_id, expected=bridge)
+        previous = state.forwarder_started_thread_id
         state.forwarder_started_thread_id = new_id
-        await _start_plan_implementation_turn(
-            codex_client,
-            bridge_dir=bridge_dir,
-            thread_id=new_id,
-            text="[System: Resume from journal. Verify prior effects before acting.]\n" + block,
-            forwarder_state=state,
-        )
+        switched = read_bridge_state(bridge_dir)
+        if (
+            switched is None
+            or switched.thread_id != new_id
+            or switched.active_turn_revision != bridge.active_turn_revision + 1
+            or switched.active_turn_id
+            or switched.pending_shell_command_id
+            or switched.active_shell_turn_id
+        ):
+            return
+        resume_text = "[System: Resume from journal. Verify prior effects first.]\n" + block
+        try:
+            async with asyncio.timeout(_ROLLOVER_START_TIMEOUT_SECONDS):
+                await _start_plan_implementation_turn(
+                    codex_client,
+                    bridge_dir=bridge_dir,
+                    thread_id=new_id,
+                    text=resume_text,
+                    forwarder_state=state,
+                    expected=switched,
+                )
+        except TimeoutError:
+            if not await _reconcile_rollover_turn(codex_client, bridge_dir, switched, resume_text):
+                raise
+        except CodexAppServerResponseError:
+            # A definitive rejection leaves an empty thread. Never roll back
+            # across a concurrent user turn or an ambiguous transport failure.
+            update_thread_id(bridge_dir, bridge.thread_id, expected=switched)
+            state.forwarder_started_thread_id = previous
+            raise
     except (OSError, RuntimeError, TimeoutError):
         _logger.warning("Codex context recovery interrupted for %s", session_id, exc_info=True)
 
@@ -6927,6 +7006,7 @@ async def _start_plan_implementation_turn(
     thread_id: str,
     text: str,
     forwarder_state: _CodexForwarderState,
+    expected: CodexNativeBridgeState | None = None,
 ) -> None:
     """
     Start a Codex Default-mode implementation turn on an existing thread.
@@ -6936,6 +7016,7 @@ async def _start_plan_implementation_turn(
     :param thread_id: Codex thread id, e.g. ``"thread_123"``.
     :param text: User input for the turn.
     :param forwarder_state: Mutable state with the current model.
+    :param expected: Idle bridge revision required by automatic recovery.
     :returns: None.
     """
     collaboration_mode = _default_collaboration_mode(forwarder_state)
@@ -6944,6 +7025,9 @@ async def _start_plan_implementation_turn(
             "Codex plan implementation skipped: current model or "
             "developer_instructions state is unknown"
         )
+        return
+    sent = read_bridge_state(bridge_dir)
+    if sent is None or sent.thread_id != thread_id or (expected is not None and sent != expected):
         return
     response = await codex_client.request(
         "turn/start",
@@ -6957,7 +7041,7 @@ async def _start_plan_implementation_turn(
     turn = result.get("turn") if isinstance(result, dict) else None
     turn_id = turn.get("id") if isinstance(turn, dict) else None
     if isinstance(turn_id, str) and turn_id:
-        update_active_turn_id(bridge_dir, turn_id)
+        record_acknowledged_turn_id(bridge_dir, sent, turn_id)
 
 
 async def _start_clear_context_plan_implementation_turn(
@@ -10173,7 +10257,7 @@ async def _post_compaction_status(
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
-    :param status: ``"in_progress"`` or ``"completed"``.
+    :param status: ``"in_progress"``, ``"completed"``, or ``"failed"``.
     :param forwarder_state: Optional state carrying the dedupe baseline.
     :returns: None.
     """
@@ -11626,8 +11710,7 @@ def _try_recover_active_turn_from_delta(
     thread_id = params.get("threadId")
     if thread_id != state.thread_id:
         return False
-    update_active_turn_id(bridge_dir, turn_id)
-    return True
+    return record_acknowledged_turn_id(bridge_dir, state, turn_id)
 
 
 def _turn_failure_already_posted(
