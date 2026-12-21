@@ -148,7 +148,7 @@ async def test_engine_asks_in_parent_and_child_unless_disabled(
     assert await _decide(engine, "codex exec task") == PolicyAction.ALLOW
 
 
-def test_fast_path_opens_for_shell_calls_only(
+def test_fast_path_closes_with_the_one_gate(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -167,8 +167,9 @@ def test_fast_path_opens_for_shell_calls_only(
             conversation=conv,
         )
 
+    # One gate (OD-7): with harness controls off the routing rule is off too.
     monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
-    assert applies("Bash")
+    assert not applies("Bash")
     assert not applies("Read")
     monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls,-worker_token_controls")
     assert not applies("Bash")

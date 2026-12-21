@@ -1532,6 +1532,16 @@ def _main_framework_context(
                     encoding="utf-8"
                 )
                 text = "\n\n".join(part for part in (current, text) if part)
+            # After a compaction or rollover, the user's requests and the journal state
+            # once (left by the forwarder for managed sessions only).
+            from omnigent.harnesses.claude_native.context_upkeep import take_context_state
+
+            try:
+                source = json.loads(payload).get("source") if payload else None
+            except (ValueError, AttributeError):
+                source = None
+            state_block = take_context_state(path.parent, source)
+            text = "\n\n".join(part for part in (text, state_block) if part)
         else:
             text = path.read_text(encoding="utf-8")
         if not startup:

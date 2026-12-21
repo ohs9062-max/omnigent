@@ -108,6 +108,26 @@ def _isolated_model_catalog_store(
 
 
 @pytest.fixture(autouse=True)
+def _no_server_user_requests(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original-request block off the mock servers' exact request lists.
+
+    The block reads the parent's items from the server (HK-19); runner tests whose mock
+    server answers every path, and asserts the requests it saw, get the runner-memory
+    source instead. A test of the server source opts back in with
+    ``@pytest.mark.server_user_requests``.
+    """
+    if request.node.get_closest_marker("server_user_requests") is not None:
+        return
+
+    async def _none(*_args: object, **_kwargs: object) -> list[tuple[str, str, str]]:
+        return []
+
+    monkeypatch.setattr("omnigent.native.request_context.fetch_user_requests", _none)
+
+
+@pytest.fixture(autouse=True)
 def _no_claude_prompt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the claude-native model-change prompt wait off a real tmux pane.
 

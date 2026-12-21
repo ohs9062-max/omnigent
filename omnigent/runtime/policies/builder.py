@@ -35,7 +35,10 @@ from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
 from omnigent.policies.builtins._shell import SHELL_TOOLS
-from omnigent.policies.builtins.harness_controls import harness_controls_apply
+from omnigent.policies.builtins.harness_controls import (
+    REQUIRED_DOCS_LABEL_KEY,
+    harness_controls_apply,
+)
 from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.policies.builtins.worker_routing import worker_token_controls_apply
 from omnigent.policies.function import resolve_function_policy
@@ -140,7 +143,7 @@ _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
 # The harness control bundle, appended after the approval guards when the gate applies.
 _HARNESS_CONTROLS_SPEC = FunctionPolicySpec(
     name="__harness_controls",
-    on=[PhaseSelector(Phase.TOOL_CALL)],
+    on=[PhaseSelector(Phase.TOOL_CALL), PhaseSelector(Phase.TOOL_RESULT)],
     function=FunctionRef(
         path="omnigent.policies.builtins.harness_controls.harness_controls",
         arguments=None,
@@ -566,8 +569,20 @@ def any_policies_apply(
     # read at build time); a coarse flag check keeps the flag-off fast path free.
     if phase == Phase.TOOL_CALL and harness_controls_apply():
         return True
+    if (
+        phase == Phase.TOOL_RESULT
+        and conversation is not None
+        and REQUIRED_DOCS_LABEL_KEY in (conversation.labels or {})
+        and harness_controls_apply(conversation.labels)
+    ):
+        return True
     # The worker routing rule reads shell calls only; other tools keep the fast path.
-    if phase == Phase.TOOL_CALL and tool_name in SHELL_TOOLS and worker_token_controls_apply():
+    if (
+        phase == Phase.TOOL_CALL
+        and tool_name in SHELL_TOOLS
+        and worker_token_controls_apply()
+        and harness_controls_apply()
+    ):
         return True
     if spec.guardrails and spec.guardrails.policies:
         return True
@@ -859,12 +874,15 @@ def build_policy_engine(
     _root_row = next(
         (c for c in tree if c.id == root_conversation_id and isinstance(c, Conversation)), conv
     )
-    if harness_controls_apply(
+    # One gate for coordinator and worker rules (OD-7): ``worker_token_controls`` only turns
+    # the worker routing rule off, as it did before the gates were unified.
+    _controls = harness_controls_apply(
         conv.labels if conv is not None else None,
         _root_row.labels if _root_row is not None else None,
-    ):
+    )
+    if _controls:
         required_specs = (*required_specs, _HARNESS_CONTROLS_SPEC)
-    if worker_token_controls_apply():
+    if _controls and worker_token_controls_apply():
         required_specs = (*required_specs, _WORKER_ROUTING_SPEC)
     all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None

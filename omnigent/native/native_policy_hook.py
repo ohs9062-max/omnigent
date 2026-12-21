@@ -393,16 +393,17 @@ def hook_payload_to_evaluation_request(
         result_data: dict[str, object] = {"result": tool_output}
         if tool_failed:
             result_data["is_error"] = True
+        request_data = {"name": tool_name, "arguments": tool_input}
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str):
+            request_data["cwd"] = cwd
         return {
             "event": {
                 "type": "PHASE_TOOL_RESULT",
                 "target": "",
                 "data": result_data,
                 "context": {},
-                "request_data": {
-                    "name": tool_name,
-                    "arguments": tool_input,
-                },
+                "request_data": request_data,
             },
         }
     return None

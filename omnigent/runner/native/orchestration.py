@@ -1435,6 +1435,12 @@ WORKER_COMPACT_ROOM = 60_000
 # A worker's first-call context with no project instructions, measured per CLI on this host.
 # Claude's is with the lean worker env below (a full launch measured ~25k more).
 _WORKER_BASE_CONTEXT = {"codex": 17_500, "claude": 29_000}
+# Working room a coordinator (root) gets above its starting context (HD-18). Replaying 23 root
+# Claude sessions, 100k cut input to an estimated 52-56% of what was recorded while
+# compacting once per 39-51 calls; tune it from measured sessions, not by guess.
+ROOT_COMPACT_ROOM = 100_000
+# A root keeps the features the lean worker env turns off (HD-17: ~25k measured for Claude).
+_ROOT_EXTRA_CONTEXT = {"codex": 0, "claude": 25_000}
 # Instruction files each CLI loads from the workspace up to the repository root.
 _WORKER_INSTRUCTION_FILES = {
     "codex": ("AGENTS.md", "AGENTS.override.md"),
@@ -1463,14 +1469,44 @@ def _workspace_instruction_tokens(workspace: str | os.PathLike[str] | None, cli:
     return total // 3
 
 
-def _is_managed_worker(session_init: RunnerSessionInitEnvelope | None) -> bool:
-    """Whether this launch is a child session with worker token controls on."""
+def _harness_controls_launch(
+    session_init: RunnerSessionInitEnvelope | None, *, older_server_default: bool
+) -> bool:
+    """
+    Whether harness controls govern this native launch (HD-15, OD-7).
+
+    The server's per-session decision (release flag ``harness_controls`` and the opt-out
+    label) is the one gate. ``worker_token_controls`` stays an off switch only, so a
+    deployment that set ``-worker_token_controls`` keeps the worker controls off.
+
+    :param session_init: The launch's init envelope; ``None`` launches are never governed.
+    :param older_server_default: The answer when the server predates the per-session
+        decision, i.e. what this launch did before the gate was unified.
+    :returns: ``True`` when the controls apply.
+    """
     from omnigent.policies.builtins.worker_routing import worker_token_controls_apply
 
+    if session_init is None or not worker_token_controls_apply():
+        return False
+    decided = session_init.harness_controls
+    return older_server_default if decided is None else decided
+
+
+def _is_managed_worker(session_init: RunnerSessionInitEnvelope | None) -> bool:
+    """Whether this launch is a child session under harness controls."""
     return bool(
         session_init is not None
         and session_init.snapshot.parent_session_id
-        and worker_token_controls_apply()
+        and _harness_controls_launch(session_init, older_server_default=True)
+    )
+
+
+def _is_managed_root(session_init: RunnerSessionInitEnvelope | None) -> bool:
+    """Whether this launch is a root (coordinator) session under harness controls."""
+    return bool(
+        session_init is not None
+        and not session_init.snapshot.parent_session_id
+        and _harness_controls_launch(session_init, older_server_default=False)
     )
 
 
@@ -1482,18 +1518,21 @@ def _worker_auto_compact_window(
     cli: str,
     workspace: str | os.PathLike[str] | None,
 ) -> int | None:
-    """*window*, or this worker's own compaction point under worker token controls.
+    """*window*, or this managed session's own compaction point.
 
-    The point is the session's estimated starting context plus :data:`WORKER_COMPACT_ROOM`.
-    An explicit window or "off" wins; roots, and every session with the feature off, are
-    unchanged.
+    The point is the session's estimated starting context plus :data:`WORKER_COMPACT_ROOM`
+    for a worker, or plus :data:`ROOT_COMPACT_ROOM` for a coordinator (root). An explicit
+    window or "off" wins; sessions without harness controls are unchanged.
     """
     if window is not None or disabled:
         return window
-    if not _is_managed_worker(session_init):
-        return None
     base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
-    point = base + WORKER_COMPACT_ROOM
+    if _is_managed_worker(session_init):
+        point = base + WORKER_COMPACT_ROOM
+    elif _is_managed_root(session_init):
+        point = base + _ROOT_EXTRA_CONTEXT[cli] + ROOT_COMPACT_ROOM
+    else:
+        return None
     return max(point, _CLAUDE_MIN_COMPACT_WINDOW) if cli == "claude" else point
 
 
@@ -11009,6 +11048,17 @@ async def _auto_create_claude_terminal(
         cli="claude",
         workspace=workspace,
     )
+    # The forwarder's context upkeep (state block after compaction, failure-only rollover)
+    # runs only for sessions under harness controls, keyed on this file.
+    from omnigent.harnesses.claude_native.context_upkeep import write_compact_window
+
+    with contextlib.suppress(OSError):
+        write_compact_window(
+            bridge_dir,
+            claude_window
+            if _is_managed_worker(session_init) or _is_managed_root(session_init)
+            else None,
+        )
     startup_instructions = await _native_startup_instructions(
         agent_spec,
         server_client,

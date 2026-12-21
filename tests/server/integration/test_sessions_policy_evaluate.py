@@ -280,6 +280,41 @@ async def test_tool_call_allow_when_no_matching_policy(
     assert "allow_cache_seconds" not in body
 
 
+async def test_document_gate_uses_native_read_results_before_planning(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
+    from omnigent.runtime import get_conversation_store
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    await asyncio.to_thread(
+        get_conversation_store().set_labels,
+        session_id,
+        {"omnigent.required_docs": "design/requirements.md"},
+    )
+    url = f"/v1/sessions/{session_id}/policies/evaluate"
+    plan = _tool_call_request("sys_journal_write_plan")
+    read = {
+        "tool_name": "Read",
+        "tool_input": {"file_path": "/repo/design/requirements.md"},
+        "cwd": "/repo",
+    }
+
+    assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_DENY"
+    failed_read = hook_payload_to_evaluation_request(
+        "PostToolUseFailure", {**read, "error": "Permission denied"}
+    )
+    assert (await client.post(url, json=failed_read)).status_code == 200
+    assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_DENY"
+    success = hook_payload_to_evaluation_request(
+        "PostToolUse", {**read, "tool_response": "design requirements"}
+    )
+    assert (await client.post(url, json=success)).status_code == 200
+    assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_ALLOW"
+
+
 def _patch_allow_cache(
     monkeypatch: pytest.MonkeyPatch,
     resolver: Any,

@@ -552,6 +552,7 @@ timeout_method = "thread"
 pythonpath = [".", "sdks/python-client", "sdks/ui"]
 markers = [
     "live: end-to-end tests requiring real LLM API key (run with --llm-api-key)",
+    "server_user_requests: tests/runner test that exercises the original-request block's server source (tests/runner/conftest.py stubs it otherwise).",
     "live_app: end-to-end tests requiring a deployed Databricks App server",
     "databricks: requires the `databricks` extra (psycopg / databricks-sdk). Deselected on the standard lanes via -m 'not databricks'; runs only in the Pytest (databricks) lane, which installs the extra. Use for tests that build a postgresql+psycopg engine or call the Databricks SDK.",
     "model(name, ...): one arg pins this test to that model overriding the suite-wide --model CLI default; multiple args fan the test out across all listed models via indirect parametrize.",

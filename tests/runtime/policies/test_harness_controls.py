@@ -323,3 +323,75 @@ def test_default_does_not_resolve_features(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(feature_flags, "resolve_feature_flags", fail)
     assert harness_controls_apply({}, {})
+
+
+def _call(conv: str, name: str, arguments: dict[str, object], docs: str | None) -> dict:
+    labels = {"omnigent.required_docs": docs} if docs is not None else {}
+    return harness_controls(
+        {
+            "type": "tool_call",
+            "data": {"name": name, "arguments": arguments},
+            "context": {"conversation_id": conv, "labels": labels},
+        }
+    )
+
+
+def _read_result(
+    conv: str,
+    name: str,
+    arguments: dict[str, object],
+    docs: str,
+    *,
+    failed: bool = False,
+) -> None:
+    harness_controls(
+        {
+            "type": "tool_result",
+            "data": {"result": "document contents", "is_error": failed},
+            "request_data": {"name": name, "arguments": arguments, "cwd": "/repo"},
+            "context": {"conversation_id": conv, "labels": {"omnigent.required_docs": docs}},
+        }
+    )
+
+
+def test_required_docs_block_planning_and_spawn_even_on_retry() -> None:
+    docs = "design/requirements.md, design/decisions.md"
+    spawn = {"agent_id": "ag_1"}
+    first = _call("conv_rd1", "sys_session_create", spawn, docs)
+    assert first["result"] == "DENY"
+    assert "design/decisions.md" in first["reason"] and "design/requirements.md" in first["reason"]
+    assert _call("conv_rd1", "sys_session_create", spawn, docs)["result"] == "DENY"
+    assert _call("conv_rd1", "sys_journal_write_plan", {}, docs)["result"] == "DENY"
+    assert _call("conv_rd1", "sys_session_send", {}, docs)["result"] == "DENY"
+
+
+def test_required_docs_read_by_read_tool_and_shell_satisfy_the_gate() -> None:
+    docs = "design/requirements.md,design/decisions.md"
+    _read_result("conv_rd2", "Read", {"file_path": "/repo/design/requirements.md"}, docs)
+    shell_read = {"command": "sed -n 1,40p design/decisions.md"}
+    _call("conv_rd2", "Bash", shell_read, docs)
+    assert _call("conv_rd2", "Task", {"prompt": "go"}, docs)["result"] == "DENY"
+    _read_result("conv_rd2", "Bash", shell_read, docs)
+    assert _call("conv_rd2", "Task", {"prompt": "go"}, docs)["result"] == "ALLOW"
+
+
+def test_required_docs_reject_failed_reads_or_a_different_worktree() -> None:
+    docs = "design/requirements.md"
+    _read_result("conv_rd5", "Bash", {"command": "cat design/requirements.md"}, docs, failed=True)
+    _read_result("conv_rd5", "Read", {"file_path": "/other/design/requirements.md"}, docs)
+    _read_result("conv_rd5", "Bash", {"command": "false && cat design/requirements.md"}, docs)
+    _read_result(
+        "conv_rd5",
+        "Bash",
+        {"command": "cat design/requirements.md", "workdir": "/other"},
+        docs,
+    )
+    assert _call("conv_rd5", "sys_journal_write_plan", {}, docs)["result"] == "DENY"
+
+
+def test_required_docs_gate_background_shell_only_and_needs_the_label() -> None:
+    docs = "AGENTS.md"
+    assert _call("conv_rd3", "Bash", {"command": "make"}, docs)["result"] == "ALLOW"
+    bg = {"command": "make train", "run_in_background": True}
+    assert _call("conv_rd3", "Bash", bg, docs)["result"] == "DENY"
+    assert _call("conv_rd4", "sys_session_create", {"agent_id": "a"}, None)["result"] == "ALLOW"

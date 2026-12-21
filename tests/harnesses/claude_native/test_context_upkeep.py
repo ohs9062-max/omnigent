@@ -1,0 +1,127 @@
+"""Post-compaction state block and failure-only rollover for managed Claude sessions."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from omnigent.harnesses.claude_native import context_upkeep as cu
+
+
+def _context(bridge: Path, tokens: int) -> None:
+    (bridge / "context.json").write_text(
+        json.dumps({"context_window_size": 1_000_000, "current_usage": {"input_tokens": tokens}})
+    )
+
+
+@pytest.fixture
+def patched(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    typed: list[str] = []
+
+    async def block(client, session_id, *, reason):
+        return f"[state {reason}]"
+
+    monkeypatch.setattr("omnigent.native.request_context.build_context_state_block", block)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.inject_slash_command",
+        lambda bridge_dir, *, command, timeout_s: typed.append(command),
+    )
+    return typed
+
+
+async def _run(bridge: Path, state: cu.UpkeepState, **kw) -> str | None:
+    async with httpx.AsyncClient(base_url="http://s") as client:
+        return await cu.upkeep(client, "conv_1", bridge, state, **kw)
+
+
+@pytest.mark.asyncio
+async def test_no_window_means_no_upkeep(tmp_path: Path, patched: list[str]) -> None:
+    _context(tmp_path, 900_000)
+    got = await _run(tmp_path, cu.UpkeepState(), pending_compaction_seq=1, last_hook_name="Stop")
+    assert got is None and patched == []
+    assert not (tmp_path / cu.CLAUDE_CONTEXT_STATE_FILE).exists()
+
+
+@pytest.mark.asyncio
+async def test_compaction_leaves_state_once_for_the_compact_hook(
+    tmp_path: Path, patched: list[str]
+) -> None:
+    cu.write_compact_window(tmp_path, 160_000)
+    state = cu.UpkeepState()
+    assert await _run(tmp_path, state, pending_compaction_seq=7, last_hook_name="PreCompact") == (
+        "compaction"
+    )
+    assert (
+        await _run(tmp_path, state, pending_compaction_seq=7, last_hook_name="PreCompact") is None
+    )
+    assert cu.take_context_state(tmp_path, "clear") == ""  # a user's /clear does not take it
+    assert cu.take_context_state(tmp_path, "compact") == "[state compaction]"
+    assert cu.take_context_state(tmp_path, "compact") == ""  # consumed once
+    assert patched == []
+
+
+@pytest.mark.asyncio
+async def test_rollover_requires_a_confirmed_failure_of_the_latest_compaction(
+    tmp_path: Path, patched: list[str]
+) -> None:
+    cu.write_compact_window(tmp_path, 160_000)
+    state = cu.UpkeepState()
+    _context(tmp_path, 180_000)  # within 1.3x: compaction is doing its job
+    assert await _run(tmp_path, state, pending_compaction_seq=None, last_hook_name="Stop") is None
+    _context(tmp_path, 400_000)
+    assert (
+        await _run(
+            tmp_path,
+            state,
+            pending_compaction_seq=None,
+            latest_compaction_seq=7,
+            last_hook_name="Stop",
+        )
+        is None
+    )
+    state.failed_compaction_seq = 6
+    assert (
+        await _run(
+            tmp_path,
+            state,
+            pending_compaction_seq=None,
+            latest_compaction_seq=7,
+            last_hook_name="Stop",
+        )
+        is None
+    )
+    state.failed_compaction_seq = 7
+    # Mid-turn: never type /clear.
+    got = await _run(
+        tmp_path,
+        state,
+        pending_compaction_seq=None,
+        latest_compaction_seq=7,
+        last_hook_name="PostToolUse",
+    )
+    assert got is None
+    got = await _run(
+        tmp_path,
+        state,
+        pending_compaction_seq=None,
+        latest_compaction_seq=7,
+        last_hook_name="Stop",
+        now=1000.0,
+    )
+    assert got == "rollover" and patched == ["/clear"]
+    assert cu.take_context_state(tmp_path, "clear") == "[state rollover]"
+    assert state.failed_compaction_seq is None
+    # A new failure inside the cooldown does not restart the pane again.
+    state.failed_compaction_seq = 8
+    got = await _run(
+        tmp_path,
+        state,
+        pending_compaction_seq=None,
+        latest_compaction_seq=8,
+        last_hook_name="Stop",
+        now=1100.0,
+    )
+    assert got is None and patched == ["/clear"]

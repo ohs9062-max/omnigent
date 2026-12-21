@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.llms.context_window import ModelPricing
 
+from omnigent.harnesses.claude_native.context_upkeep import CLAUDE_CONTEXT_STATE_FILE
 from omnigent.inner.hook_scripts.subagent_router import (
     AGENT_TOOL_MATCHER as CLAUDE_SUBAGENT_TOOL_MATCHER,
 )
@@ -2812,6 +2813,8 @@ def build_hook_settings(
         if subcommand == "startup-context":
             project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
             missing_context += f" && [ ! -e {project_file} ]"
+            state_file = shlex.quote(str(bridge_dir / CLAUDE_CONTEXT_STATE_FILE))
+            missing_context += f" && [ ! -e {state_file} ]"
         command_text = (
             f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
             f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"

@@ -10,6 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import re
+import shlex
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, TypeAlias
 
@@ -273,10 +276,124 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
     return ask
 
 
+# Required documents before long work (P0-4, D04). A session (or the label copied from its
+# root) lists documents. Count successful reads before a plan, spawn, or background call.
+REQUIRED_DOCS_LABEL_KEY = "omnigent.required_docs"
+_READ_TOOLS = frozenset({"Read", "read_file", "view", "sys_os_read"})
+_LONG_WORK_TOOLS = frozenset(
+    {
+        "sys_session_create",
+        "sys_session_send",
+        "sys_call_async",
+        "Task",
+        "Agent",
+        "spawn_agent",
+        "sys_journal_write_plan",
+        "EnterPlanMode",
+        "TodoWrite",
+        "update_plan",
+    }
+)
+_READS_KEPT_SESSIONS = 512
+_session_reads: OrderedDict[str, set[str]] = OrderedDict()
+
+
+def _required_docs(labels: object) -> tuple[str, ...]:
+    raw = labels.get(REQUIRED_DOCS_LABEL_KEY) if isinstance(labels, Mapping) else None
+    if not isinstance(raw, str):
+        return ()
+    return tuple(sorted({posixpath.normpath(d.strip()) for d in raw.split(",") if d.strip()}))
+
+
+def _read_paths(name: str, args: _Json) -> list[str]:
+    if name in _READ_TOOLS:
+        path = args.get("file_path", args.get("path"))
+        return [path] if isinstance(path, str) else []
+    command = args.get("command")
+    if name not in SHELL_TOOLS or not isinstance(command, str):
+        return []
+    # Only count plain reader invocations. Conditional commands, redirects and
+    # scripts can succeed without producing any of the requested file contents.
+    if re.search(r"[;&|<>()`$\r\n*?\[\]]", command):
+        return []
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return []
+    if not argv:
+        return []
+    reader, *paths = argv
+    if reader == "sed" and paths[:1] == ["-n"] and len(paths) >= 3:
+        if not re.fullmatch(r"\d+(?:,\d+)?p", paths[1]):
+            return []
+        paths = paths[2:]
+    elif reader in {"head", "tail"} and paths[:1] == ["-n"] and len(paths) >= 3:
+        if not paths[1].isdigit() or not paths[1].strip("0"):
+            return []
+        paths = paths[2:]
+    elif reader not in {"cat", "head", "tail", "nl"}:
+        return []
+    return paths if all(not path.startswith("-") for path in paths) else []
+
+
+def _note_reads(event: _Json, conversation_id: str, docs: tuple[str, ...]) -> None:
+    request = event.get("request_data")
+    data = event["data"]
+    if not isinstance(request, dict) or data.get("is_error") or not data.get("result"):
+        return
+    name, args = _tool_call({"data": request})
+    cwd = request.get("cwd")
+    cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else ""
+    workdir = args.get("workdir", cwd) if name in SHELL_TOOLS else cwd
+    if not isinstance(workdir, str) or (not cwd and workdir):
+        return
+    paths = {
+        posixpath.normpath(posixpath.join(cwd, workdir, path)) for path in _read_paths(name, args)
+    }
+    read = {doc for doc in docs if posixpath.normpath(posixpath.join(cwd, doc)) in paths}
+    if not read:
+        return
+    seen = _session_reads.setdefault(conversation_id, set())
+    _session_reads.move_to_end(conversation_id)
+    seen.update(read)
+    while len(_session_reads) > _READS_KEPT_SESSIONS:
+        _session_reads.popitem(last=False)
+
+
+def _required_docs_before_long_work(event: _Json) -> _Json | None:
+    """Record successful reads and deny known long-work calls until they are complete."""
+    context = event.get("context")
+    context = context if isinstance(context, dict) else {}
+    conversation_id = context.get("conversation_id")
+    if not isinstance(conversation_id, str):
+        return None
+    docs = _required_docs(context.get("labels"))
+    if not docs:
+        return None
+    if event["type"] == "tool_result":
+        _note_reads(event, conversation_id, docs)
+        return None
+    name, args = _tool_call(event)
+    long_work = name in _LONG_WORK_TOOLS or (
+        name in SHELL_TOOLS and args.get("run_in_background") is True
+    )
+    if not long_work:
+        return None
+    missing = [doc for doc in docs if doc not in _session_reads.get(conversation_id, ())]
+    if not missing:
+        return None
+    return _decision(
+        "DENY",
+        "Read the required documents before planning, delegating, or starting background work: "
+        f"{', '.join(missing)}. Use the file reader or a direct shell read.",
+    )
+
+
 # Add later P0 tool-call rules here; the first non-None decision wins.
 _RULES: tuple[Callable[[_Json], _Json | None], ...] = (
     _deny_approval_skipping_spawn,
     _shell_approval_rule,
+    _required_docs_before_long_work,
 )
 
 
@@ -287,7 +404,12 @@ def harness_controls(event: _Json) -> _Json:
     :param event: V0 policy event; each rule reads what it needs (tool call, labels, usage).
     :returns: The first rule's decision, else ALLOW (also when a rule raises).
     """
-    if event.get("type") != "tool_call" or not isinstance(event.get("data"), dict):
+    if not isinstance(event.get("data"), dict):
+        return _ALLOW
+    if event.get("type") == "tool_result":
+        _required_docs_before_long_work(event)
+        return _ALLOW
+    if event.get("type") != "tool_call":
         return _ALLOW
     for rule in _RULES:
         try:

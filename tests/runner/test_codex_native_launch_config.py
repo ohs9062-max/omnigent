@@ -907,3 +907,39 @@ def test_claude_worker_lean_env_keeps_a_runner_setting(monkeypatch) -> None:
     got = _claude_worker_lean_env(_worker_envelope(True, "conv_root"))
     assert "CLAUDE_CODE_DISABLE_ARTIFACT" not in got
     assert got["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("stamped", "parent", "features", "cli", "expected"),
+    [
+        # A coordinator under harness controls compacts at its base + the root room (HD-18).
+        (True, None, None, "codex", 17_500 + 100_000),
+        (True, None, None, "claude", 29_000 + 25_000 + 100_000),
+        (False, None, None, "codex", None),  # opted out (label) or flag off: CLI default
+        (None, None, None, "codex", None),  # an older server: roots unchanged
+        (True, None, "-worker_token_controls", "codex", None),  # old off switch still works
+        # One gate for workers too (OD-7): the server's "off" now reaches the worker window.
+        (False, "conv_root", None, "codex", None),
+        (True, "conv_root", None, "codex", 17_500 + 60_000),
+    ],
+)
+def test_root_and_worker_windows_follow_the_one_gate(
+    monkeypatch, tmp_path, stamped, parent, features, cli, expected
+) -> None:
+    from omnigent.runner.native.orchestration import _worker_auto_compact_window
+
+    if features is None:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    got = _worker_auto_compact_window(
+        None, _worker_envelope(stamped, parent), disabled=False, cli=cli, workspace=tmp_path
+    )
+    assert got == expected
+
+
+def test_worker_lean_env_follows_the_servers_off_decision(monkeypatch) -> None:
+    from omnigent.runner.native.orchestration import _claude_worker_lean_env
+
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    assert _claude_worker_lean_env(_worker_envelope(False, "conv_root")) == {}

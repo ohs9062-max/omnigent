@@ -3415,7 +3415,9 @@ async def _execute_subagent_tool(
     # On copy failure we surface the error to the parent and post no
     # event — but first undo the registrations made above so a failed
     # spawn doesn't leak a phantom child.
-    forwarded_message = _with_original_request(message, conversation_id, child_session_id)
+    forwarded_message = await _with_original_request(
+        message, conversation_id, child_session_id, server_client=server_client
+    )
     copy_result = await _build_subagent_message_content(
         forwarded_message,
         file_ids,
@@ -3490,7 +3492,9 @@ async def _execute_subagent_tool(
 async def _send_with_original_request(
     child_id: str, message: str, *, conversation_id: str, **kwargs: Any
 ) -> str:
-    forwarded = _with_original_request(message, conversation_id, child_id)
+    forwarded = await _with_original_request(
+        message, conversation_id, child_id, server_client=kwargs.get("server_client")
+    )
     result = await _send_to_existing_session(
         child_id, forwarded, conversation_id=conversation_id, **kwargs
     )
@@ -3895,123 +3899,89 @@ async def _tree_capped_cost_budget(
     return out
 
 
-_ORIGINAL_REQUEST_MAX_CHARS = 4000
 # Children (per parent) that already received the block; runner memory only, no DB.
 _original_request_sent: dict[str, set[str]] = {}
 
 
 def _real_user_text(item: object) -> str | None:
-    """
-    Return a history item's text when it is a real user message, else ``None``.
+    """Return a history item's text when the user wrote it (see ``request_context``)."""
+    from omnigent.native.request_context import real_user_text
 
-    :param item: One runner history item, e.g. ``{"role": "user", "content": "hi"}``.
-    :returns: The message text, or ``None`` for non-user items, system notices and empty text.
-    """
-    if not isinstance(item, dict) or item.get("type") not in (None, "message"):
-        return None
-    if item.get("role") != "user":
-        return None
-    content = item.get("content")
-    if isinstance(content, str):
-        text = content
-    elif isinstance(content, list):
-        text = "".join(
-            part.get("text", "")
-            for part in content
-            if isinstance(part, dict)
-            and part.get("type") in ("input_text", "text")
-            and isinstance(part.get("text"), str)
-        )
-    else:
-        return None
-    if not text.strip() or text.lstrip().startswith("[System:"):
-        return None
-    return text
+    return real_user_text(item)
 
 
-def _original_request_block(parent_session_id: str, max_chars: int | None = None) -> str:
-    """
-    Frame the parent's first (and, if different, latest) real user message for a child.
-
-    Read from the runner's in-memory history; system notices (``[System: ...]``),
-    tool results and non-user items are skipped. Each message carries its item ref and a
-    short sha256 so a verifier can check the version. Over-long text is truncated with a
-    retrieval hint rather than dropped.
-
-    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
-    :param max_chars: Cap for the whole block; text is truncated to fit, ``""`` if even the
-        refs/hashes/hints do not fit.
-    :returns: The block to append to the message, or ``""`` when there is nothing to send.
-    """
-    import hashlib
-
+def _memory_user_requests(parent_session_id: str) -> list[tuple[str, str, str]]:
+    """First and latest user messages from the runner's in-memory history (fallback only)."""
     from omnigent.runner import app as _app
 
     history = _app._session_histories_ref.get(parent_session_id) or []
     positions = [pos for pos, item in enumerate(history) if _real_user_text(item) is not None]
     if not positions:
-        _logger.debug("no user message to forward to a child of %s", parent_session_id)
-        return ""
+        return []
     picked = [(positions[0], "Original user request")]
     if positions[-1] != positions[0]:
         picked.append((positions[-1], "Latest user request"))
-    parts: list[tuple[str, str]] = []  # (header, text)
+    out = []
     for pos, label in picked:
-        text = _real_user_text(history[pos]) or ""
         raw_id = history[pos].get("id")
         ref = raw_id if isinstance(raw_id, str) and raw_id else f"history[{pos}]"
-        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-        parts.append(
-            (
-                f"\n\n[{label} (parent session {parent_session_id}, item {ref}, "
-                f"sha256 {sha}) — verbatim]\n",
-                text,
+        out.append((label, ref, _real_user_text(history[pos]) or ""))
+    return out
+
+
+async def _original_request_block(
+    parent_session_id: str,
+    max_chars: int | None = None,
+    *,
+    server_client: httpx.AsyncClient | None = None,
+) -> str:
+    """
+    Frame the parent's first (and, if different, latest) user-written message for a child.
+
+    Read from the server's stored items, the state of record, which holds input typed into
+    a native TUI too; the runner's in-memory history is only the fallback when the server
+    cannot be read. Each message carries its item ID and a short sha256 so a verifier can
+    check the version; over-long text is truncated with a retrieval hint, never dropped.
+
+    :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
+    :param max_chars: Cap for the whole block; ``""`` if even the refs/hashes/hints do not fit.
+    :param server_client: Client for the Omnigent server; ``None`` reads runner memory only.
+    :returns: The block to append to the message, or ``""`` when there is nothing to send.
+    """
+    from omnigent.native.request_context import fetch_user_requests, render_requests
+
+    picked: list[tuple[str, str, str]] = []
+    if server_client is not None:
+        try:
+            picked = await fetch_user_requests(server_client, parent_session_id)
+        except (httpx.HTTPError, ValueError, RuntimeError):  # RuntimeError: client closed
+            _logger.warning(
+                "original request of %s not read from the server; using runner memory",
+                parent_session_id,
+                exc_info=True,
             )
-        )
-
-    def render(takes: list[int]) -> str:
-        out = []
-        for (header, text), take in zip(parts, takes, strict=True):
-            body = text[:take]
-            if take < len(text):
-                body += (
-                    f"\n[truncated {len(text) - take} chars — read with sys_session_get_history "
-                    f"conversation_id={parent_session_id} ...]"
-                )
-            out.append(header + body)
-        return "".join(out)
-
-    takes = [min(len(t), _ORIGINAL_REQUEST_MAX_CHARS) for _, t in parts]
-    block = render(takes)
-    if max_chars is None or len(block) <= max_chars:
-        return block
-    # Conservative minimum: every part truncated to nothing, markers included.
-    floor = len(render([0] * len(parts)))
-    if floor > max_chars:
+    if not picked:
+        picked = _memory_user_requests(parent_session_id)
+    if not picked:
+        _logger.warning("no user message to forward to a child of %s", parent_session_id)
+        return ""
+    block = render_requests(parent_session_id, picked, max_chars, source="parent session")
+    if not block:
         _logger.warning(
-            "original request block omitted for a child of %s: refs/hints need %d chars, "
-            "only %d available",
+            "original request block omitted for a child of %s: refs/hints need more than %s chars",
             parent_session_id,
-            floor,
             max_chars,
         )
-        return ""
-    remaining = max_chars - floor
-    fitted: list[int] = []
-    for idx, take in enumerate(takes):
-        share = min(take, remaining // (len(takes) - idx))
-        fitted.append(share)
-        remaining -= share
-    block = render(fitted)
-    while len(block) > max_chars and any(fitted):  # digit-width slack in the markers
-        pos = max(range(len(fitted)), key=fitted.__getitem__)
-        fitted[pos] = max(0, fitted[pos] - (len(block) - max_chars))
-        block = render(fitted)
-    return block if len(block) <= max_chars else ""
+    return block
 
 
-def _with_original_request(
-    message: str, parent_session_id: str, child_session_id: str | None = None
+async def _with_original_request(
+    message: str,
+    parent_session_id: str,
+    child_session_id: str | None = None,
+    *,
+    server_client: httpx.AsyncClient | None = None,
+    message_max_chars: int = LEGACY_SESSION_MESSAGE_MAX_CHARS,
 ) -> str:
     """
     Append the original-request block, truncating it (never silently dropping it) to fit.
@@ -4022,14 +3992,18 @@ def _with_original_request(
     :param message: The parent-written message for the child.
     :param parent_session_id: The spawning session, e.g. ``"conv_abc123"``.
     :param child_session_id: The target child, e.g. ``"conv_child"``; ``None`` always attaches.
+    :param server_client: Client for the Omnigent server, the source of the user's words.
+    :param message_max_chars: Total message limit for the destination server.
     :returns: ``message`` with the block, or unchanged when already sent or nothing fits.
     """
     if child_session_id is not None and child_session_id in _original_request_sent.get(
         parent_session_id, ()
     ):
         return message
-    block = _original_request_block(
-        parent_session_id, LEGACY_SESSION_MESSAGE_MAX_CHARS - len(message)
+    block = await _original_request_block(
+        parent_session_id,
+        message_max_chars - len(message),
+        server_client=server_client,
     )
     return message + block
 
@@ -4340,7 +4314,9 @@ async def _execute_session_create(
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": _with_original_request(message, conversation_id),
+                                "text": await _with_original_request(
+                                    message, conversation_id, server_client=server_client
+                                ),
                             }
                         ],
                     },
@@ -4378,10 +4354,10 @@ async def _execute_session_create(
             info = await server_client.get("/v1/info", timeout=30.0)
             info.raise_for_status()
             info_data = info.json()
+        server_max_chars = info_data.get("session_message_max_chars")
+        if not isinstance(server_max_chars, int) or isinstance(server_max_chars, bool):
+            server_max_chars = LEGACY_SESSION_MESSAGE_MAX_CHARS
         if long_first_task:
-            server_max_chars = info_data.get("session_message_max_chars")
-            if not isinstance(server_max_chars, int) or isinstance(server_max_chars, bool):
-                server_max_chars = LEGACY_SESSION_MESSAGE_MAX_CHARS
             if len(str(message)) > server_max_chars:
                 return json.dumps(
                     {
@@ -4547,12 +4523,18 @@ async def _execute_session_create(
                 _optional_string(data.get("project_id")), server_client
             ),
         }
-        if placement in ("same_host", "host") and args.get("message"):
+        if placement in ("same_host", "host") and isinstance(message, str) and message:
             from omnigent.runner.session_message import execute_message_tool
 
+            first_task = await _with_original_request(
+                message,
+                conversation_id,
+                server_client=server_client,
+                message_max_chars=min(server_max_chars, SESSION_MESSAGE_MAX_CHARS),
+            )
             initial_message = json.loads(
                 await execute_message_tool(
-                    {"session_id": data["id"], "message": args["message"]},
+                    {"session_id": data["id"], "message": first_task},
                     server_client,
                     conversation_id,
                 )

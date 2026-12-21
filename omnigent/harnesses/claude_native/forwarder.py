@@ -68,6 +68,11 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
     preserved_compaction_snapshot,
     read_transcript_records,
 )
+from omnigent.harnesses.claude_native.context_upkeep import (
+    UpkeepState,
+    read_compact_window,
+    upkeep,
+)
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
@@ -1582,6 +1587,8 @@ async def forward_claude_transcript_to_session(
     item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     compaction_retries = _PostRetryTracker()
+    # Post-compaction state block and failure-only rollover (managed sessions only).
+    upkeep_state = UpkeepState()
     subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     subagent_status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
@@ -1703,6 +1710,8 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
+                        upkeep_state.failed_compaction_seq = None
+                        upkeep_state.handled_compaction_seqs.clear()
                         # After a /clear or /fork the parent now resolves
                         # to a new ``<session_uuid>/subagents/`` directory
                         # on disk, so old sub-agent entries are dead. Drop
@@ -1911,12 +1920,15 @@ async def forward_claude_transcript_to_session(
                         if dedupe.pending_compaction_dismiss_seq is not None:
                             dismiss_seq = dedupe.pending_compaction_dismiss_seq
                             dedupe.pending_compaction_dismiss_seq = None
-                            await _maybe_dismiss_stranded_compaction_spinner(
+                            refused = await _maybe_dismiss_stranded_compaction_spinner(
                                 client,
                                 session_id=current_session_id,
                                 bridge_dir=bridge_dir,
                                 seq=dismiss_seq,
                             )
+                            if refused:
+                                upkeep_state.failed_compaction_seq = dismiss_seq
+                        await _context_upkeep(client, current_session_id, bridge_dir, upkeep_state)
                         # Child history is an independent lane: a large backlog
                         # must never delay the next parent delta/transcript poll.
                         if subagent_task is None:
@@ -6476,6 +6488,41 @@ def _read_hook_events_for_state(
     )
 
 
+async def _context_upkeep(
+    client: httpx.AsyncClient, session_id: str, bridge_dir: Path, state: UpkeepState
+) -> None:
+    """
+    Run the managed session's context upkeep for this poll; never breaks forwarding.
+
+    Sessions without a compaction window (no harness controls) cost one file read.
+
+    :param client: Server client.
+    :param session_id: The Omnigent session, e.g. ``"conv_abc123"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param state: This forwarder's upkeep memory.
+    :returns: None.
+    """
+    if read_compact_window(bridge_dir) is None:
+        return
+    try:
+        compaction = await asyncio.to_thread(_read_compaction_state, bridge_dir)
+        if compaction.pending is None and state.failed_compaction_seq != compaction.last_seq:
+            return
+        await upkeep(
+            client,
+            session_id,
+            bridge_dir,
+            state,
+            pending_compaction_seq=(
+                compaction.pending.seq if compaction.pending is not None else None
+            ),
+            last_hook_name=_last_observer_hook_name(bridge_dir),
+            latest_compaction_seq=compaction.last_seq,
+        )
+    except Exception:
+        _logger.warning("context upkeep failed for %s", session_id, exc_info=True)
+
+
 async def _prescan_precompact_edges(
     bridge_dir: Path,
     hook_state: HookForwardState | None,
@@ -8759,7 +8806,7 @@ async def _maybe_dismiss_stranded_compaction_spinner(
     session_id: str,
     bridge_dir: Path,
     seq: int,
-) -> None:
+) -> bool:
     """
     Dismiss the "Compacting…" spinner when Claude declines to compact.
 
@@ -8782,10 +8829,10 @@ async def _maybe_dismiss_stranded_compaction_spinner(
     :param session_id: Omnigent session/conversation id, e.g. ``"conv_abc123"``.
     :param bridge_dir: Native Claude bridge directory.
     :param seq: The refused compaction's own ``PreCompact`` seq.
-    :returns: None.
+    :returns: Whether the refused compaction's pending token was discarded.
     """
     if not await _discard_pending_compaction(bridge_dir, seq):
-        return
+        return False
     try:
         await _post_external_compaction_status(
             client,
@@ -8799,6 +8846,7 @@ async def _maybe_dismiss_stranded_compaction_spinner(
             exc_info=True,
             extra={"session_id": session_id},
         )
+    return True
 
 
 async def _claim_standalone_completion(bridge_dir: Path) -> int | None:
