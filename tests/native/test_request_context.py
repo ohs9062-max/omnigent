@@ -107,3 +107,11 @@ async def test_long_work_state_does_not_displace_request_refs(
 async def test_state_block_empty_when_server_unreadable() -> None:
     async with httpx.AsyncClient(transport=_server(fail=True), base_url="http://s") as client:
         assert await build_context_state_block(client, "conv_1", reason="rollover") == ""
+
+
+def test_request_excerpt_preserves_goal_and_final_constraint() -> None:
+    from omnigent.native.request_context import render_requests
+
+    block = render_requests("conv_a", [("first", "item_a", "goal" + "x" * 5000 + "limit")], 500)
+    assert len(block) <= 500
+    assert "goal" in block and "truncated" in block and block.endswith("limit")

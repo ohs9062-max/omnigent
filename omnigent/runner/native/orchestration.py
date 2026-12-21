@@ -1452,7 +1452,9 @@ _CLAUDE_MIN_COMPACT_WINDOW = 100_000
 # this far above the starting one (summary, re-attached files and skills). Without both, most
 # of the room is gone before any work: production roots compacted every 2-9 calls (HD-20).
 _CLAUDE_COMPACT_EARLY = 33_000
-_CLAUDE_COMPACT_CARRY = 30_000
+_CLAUDE_WORKER_CARRY = 30_000
+# Total post-reset context, including workspace instructions (HD-21).
+_CLAUDE_ROOT_RESET_CONTEXT = 84_000
 _CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024
 
 
@@ -1535,12 +1537,17 @@ def _worker_auto_compact_window(
     base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
     if _is_managed_worker(session_init):
         point = base + WORKER_COMPACT_ROOM
+        if cli == "claude":
+            point += _CLAUDE_WORKER_CARRY
     elif _is_managed_root(session_init):
-        point = base + _ROOT_EXTRA_CONTEXT[cli] + ROOT_COMPACT_ROOM
+        start = base + _ROOT_EXTRA_CONTEXT[cli]
+        if cli == "claude":
+            start = max(start, _CLAUDE_ROOT_RESET_CONTEXT)
+        point = start + ROOT_COMPACT_ROOM
     else:
         return None
     if cli == "claude":
-        point += _CLAUDE_COMPACT_EARLY + _CLAUDE_COMPACT_CARRY
+        point += _CLAUDE_COMPACT_EARLY
         return max(point, _CLAUDE_MIN_COMPACT_WINDOW)
     return point
 

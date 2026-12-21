@@ -155,9 +155,13 @@ def render_requests(
         for (header, text), take in zip(parts, takes, strict=True):
             body = text[:take]
             if take < len(text):
-                body += (
-                    f"\n[truncated {len(text) - take} chars — read with sys_session_get_history "
-                    f"conversation_id={session_id} ...]"
+                body = (
+                    text[: (take + 1) // 2]
+                    + (
+                        f"\n[truncated {len(text) - take} chars — sys_session_get_history "
+                        f"conversation_id={session_id} ...]\n"
+                    )
+                    + text[len(text) - take // 2 :]
                 )
             out.append(header + body)
         return "".join(out)

@@ -943,3 +943,19 @@ def test_worker_lean_env_follows_the_servers_off_decision(monkeypatch) -> None:
 
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     assert _claude_worker_lean_env(_worker_envelope(False, "conv_root")) == {}
+
+
+def test_claude_root_reset_includes_workspace_instructions(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    from omnigent.runner.native.orchestration import _worker_auto_compact_window
+
+    (tmp_path / ".git").mkdir()
+    root = _worker_envelope(True, None)
+    for size, expected in [(27_000, 217_000), (120_000, 227_000)]:
+        (tmp_path / "CLAUDE.md").write_text("x" * size)
+        assert (
+            _worker_auto_compact_window(
+                None, root, disabled=False, cli="claude", workspace=tmp_path
+            )
+            == expected
+        )
