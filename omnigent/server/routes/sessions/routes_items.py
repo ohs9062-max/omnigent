@@ -78,6 +78,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
 # Agents rail; the cap bounds the in-memory walk.
@@ -200,6 +201,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
+        item_id: str | None = Query(default=None),
     ) -> Response:
         """
         List items in a session with cursor-based pagination.
@@ -219,6 +221,7 @@ def register_items_routes(
             default) or ``"desc"``.
         :param type: Only items of this type, e.g. ``"message"``; ``None``
             lists every type. An unknown type is a 422.
+        :param item_id: Read only this item in the authorized session.
         :returns: A page of flattened conversation items, documented as
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
@@ -238,6 +241,16 @@ def register_items_routes(
                 conv = access.conversation or conversation_store.get_conversation(session_id)
                 if conv is None:
                     raise _session_not_found()
+                if item_id is not None:
+                    normalized_id = parse_uuid(item_id)
+                    item = (
+                        conversation_store.get_item(session_id, normalized_id)
+                        if normalized_id is not None
+                        else None
+                    )
+                    if item is None or (type is not None and item.type != type):
+                        return conv, PagedList()
+                    return conv, PagedList(data=[item], first_id=item.id, last_id=item.id)
                 return conv, conversation_store.list_items(
                     session_id,
                     limit=limit,

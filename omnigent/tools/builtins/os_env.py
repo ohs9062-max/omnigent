@@ -32,6 +32,7 @@ in one file makes that future deletion clean.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -65,6 +66,17 @@ _OS_READ_SCHEMA: dict[str, Any] = {
         "limit": {
             "type": "integer",
             "description": "Maximum number of lines to return.",
+        },
+        "fingerprint": {
+            "type": "boolean",
+            "description": "Include a version for this text range if it will be needed again.",
+        },
+        "if_unchanged": {
+            "type": "string",
+            "description": (
+                "Version returned by an earlier read of the same path and range. "
+                "Return only metadata if that range is unchanged. Omit when you need the text."
+            ),
         },
     },
     "required": ["path"],
@@ -197,6 +209,27 @@ class _OSEnvBackedTool(Tool):
         raise NotImplementedError
 
 
+def versioned_read_result(result: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """Avoid re-delivering a text range the caller already has, on explicit opt-in."""
+    previous = args.get("if_unchanged")
+    if not previous and args.get("fingerprint") is not True:
+        return result
+    content = result.get("content")
+    if result.get("encoding") != "utf-8" or not isinstance(content, str):
+        return result
+    version = hashlib.sha256(
+        json.dumps(
+            [result.get("path"), result.get("offset"), result.get("limit"), content],
+            ensure_ascii=True,
+        ).encode("ascii")
+    ).hexdigest()
+    payload = {**result, "version": version}
+    if version == previous:
+        del payload["content"]
+        payload["unchanged"] = True
+    return payload
+
+
 class SysOsReadTool(_OSEnvBackedTool):
     """``sys_os_read`` — read text from a file in the OS env."""
 
@@ -232,18 +265,12 @@ class SysOsReadTool(_OSEnvBackedTool):
         :param kwargs: Parsed args; ``path`` is required.
         :returns: OpResult from the OSEnvironment.
         """
-        return dict(
-            await self._os_env.read(
-                path=kwargs["path"],
-                offset=kwargs.get("offset", 1),
-                # Unspecified limit → agent-tool default (2 000 lines).
-                # None is now "unlimited" in _read_impl, so we must be explicit.
-                # Use is-None check (not `or`) so that invalid values like 0 are
-                # forwarded to os_env.read for validation rather than silently
-                # replaced with the default.
-                limit=(lv if (lv := kwargs.get("limit")) is not None else _DEFAULT_READ_LIMIT),
-            )
+        result = await self._os_env.read(
+            path=kwargs["path"],
+            offset=kwargs.get("offset", 1),
+            limit=(lv if (lv := kwargs.get("limit")) is not None else _DEFAULT_READ_LIMIT),
         )
+        return versioned_read_result(dict(result), kwargs)
 
 
 class SysOsWriteTool(_OSEnvBackedTool):

@@ -57,3 +57,29 @@ def test_invoke_error_keeps_unicode_readable_and_surrogates_transport_safe(
     assert "\\udcff" in serialized
     serialized.encode("utf-8")
     assert json.loads(serialized) == {"error": str(error)}
+
+
+def test_versioned_read_skips_resending_only_the_same_text_range(tool_ctx: ToolContext) -> None:
+    result = {"content": "first section", "encoding": "utf-8", "path": "/doc", "offset": 1}
+    tool = SysOsReadTool(cast(OSEnvironment, _FakeOSEnvironment(result=result)))
+
+    def read(**args: object) -> dict[str, object]:
+        return json.loads(tool.invoke(json.dumps({"path": "/doc", **args}), tool_ctx))
+
+    assert read() == result
+    first = read(fingerprint=True)
+    repeated = read(if_unchanged=first["version"])
+    assert repeated == {
+        "encoding": "utf-8",
+        "path": "/doc",
+        "offset": 1,
+        "version": first["version"],
+        "unchanged": True,
+    }
+
+    result["offset"] = 2
+    other_range = read(if_unchanged=first["version"])
+    assert other_range["content"] == "first section" and other_range["version"] != first["version"]
+    result.update(offset=1, content="revised section")
+    changed = read(if_unchanged=first["version"])
+    assert changed["content"] == "revised section" and changed["version"] != first["version"]

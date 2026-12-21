@@ -3744,7 +3744,7 @@ def _codex_policy_hooks_settings(
     prompt_submit: list[_JsonObject] = [hook]
     if turn_routing:
         prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
-    from omnigent.native.context_upkeep import read_compact_window
+    from omnigent.native.context_upkeep import CONTEXT_STATE_FILE, read_compact_window
 
     hooks: _JsonObject = {
         "PreToolUse": [{"hooks": [hook]}],
@@ -3752,7 +3752,7 @@ def _codex_policy_hooks_settings(
         "UserPromptSubmit": [{"hooks": prompt_submit}],
         "Stop": [{"hooks": [hook]}],
     }
-    if read_compact_window(bridge_dir) is not None:
+    if (bridge_dir / CONTEXT_STATE_FILE).is_file() or read_compact_window(bridge_dir) is not None:
         hooks["SessionStart"] = [
             {"hooks": [_codex_session_context_hook(bridge_dir, python_executable)]}
         ]

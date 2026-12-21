@@ -49,14 +49,16 @@ def take_context_state(bridge_dir: Path, source: object) -> str:
     """
     Consume the state block for a ``SessionStart`` of *source*, or return ``""``.
 
-    ``compact`` takes any block; ``clear`` only a rollover's, so a user's own ``/clear``
-    is not handed a stale compaction block.
+    Each startup source consumes only the state prepared for that reset.
 
     :param bridge_dir: Bridge directory.
     :param source: The hook payload's ``source``, e.g. ``"compact"``.
     :returns: The block text without its reason line.
     """
-    if source not in ("compact", "clear"):
+    expected = {"compact": "compaction", "clear": "rollover", "resume": "resume"}.get(
+        source if isinstance(source, str) else ""
+    )
+    if expected is None:
         return ""
     path = bridge_dir / CONTEXT_STATE_FILE
     if not path.exists():
@@ -66,7 +68,7 @@ def take_context_state(bridge_dir: Path, source: object) -> str:
     try:
         with FileLock(str(path) + ".lock", timeout=1):
             reason, _, block = path.read_text(encoding="utf-8").partition("\n")
-            if source == "clear" and reason != f"{STATE_REASON_PREFIX}rollover":
+            if reason != f"{STATE_REASON_PREFIX}{expected}":
                 return ""
             path.unlink()
             return block
@@ -83,7 +85,7 @@ async def write_context_state(
     :param client: Server client.
     :param session_id: The Omnigent session, e.g. ``"conv_abc123"``.
     :param bridge_dir: Bridge directory.
-    :param reason: ``"compaction"`` or ``"rollover"``.
+    :param reason: ``"compaction"``, ``"rollover"``, or ``"resume"``.
     :returns: Whether a block was written.
     """
     from omnigent.native.request_context import build_context_state_block

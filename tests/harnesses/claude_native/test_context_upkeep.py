@@ -65,6 +65,16 @@ async def test_compaction_leaves_state_once_for_the_compact_hook(
 
 
 @pytest.mark.asyncio
+async def test_resume_state_is_consumed_only_by_resume(tmp_path: Path, patched: list[str]) -> None:
+    async with httpx.AsyncClient(base_url="http://s") as client:
+        await shared.write_context_state(client, "conv_1", tmp_path, reason="resume")
+    for source in ("startup", "compact", "clear"):
+        assert shared.take_context_state(tmp_path, source) == ""
+    assert shared.take_context_state(tmp_path, "resume") == "[state resume]"
+    assert shared.take_context_state(tmp_path, "resume") == ""
+
+
+@pytest.mark.asyncio
 async def test_rollover_requires_a_confirmed_failure_of_the_latest_compaction(
     tmp_path: Path, patched: list[str]
 ) -> None:

@@ -153,6 +153,7 @@ def render_requests(
         (
             f"\n\n[{label} ({source} {session_id}, item {item_id}, "
             f"sha256 {hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}) — verbatim]\n",
+            item_id,
             text,
         )
         for label, item_id, text in picked
@@ -162,21 +163,21 @@ def render_requests(
 
     def render(takes: list[int]) -> str:
         out = []
-        for (header, text), take in zip(parts, takes, strict=True):
+        for (header, item_id, text), take in zip(parts, takes, strict=True):
             body = text[:take]
             if take < len(text):
                 body = (
                     text[: (take + 1) // 2]
                     + (
                         f"\n[truncated {len(text) - take} chars — sys_session_get_history "
-                        f"conversation_id={session_id} ...]\n"
+                        f"conversation_id={session_id} item_id={item_id}]\n"
                     )
                     + text[len(text) - take // 2 :]
                 )
             out.append(header + body)
         return "".join(out)
 
-    takes = [min(len(text), REQUEST_MAX_CHARS) for _, text in parts]
+    takes = [min(len(text), REQUEST_MAX_CHARS) for _, _, text in parts]
     block = render(takes)
     if max_chars is None or len(block) <= max_chars:
         return block
@@ -203,7 +204,12 @@ async def _journal(
     resp = await wait_out_rate_limits(
         lambda: client.get(
             f"/v1/sessions/{session_id}/journal",
-            params={"kind": kind, "order": "desc", "limit": limit},
+            params={
+                "kind": kind,
+                "order": "desc",
+                "limit": limit,
+                **({"include_step_status": "true"} if kind == "plan" else {}),
+            },
             timeout=10.0,
         ),
         budget_s=10.0,
@@ -226,12 +232,19 @@ async def fetch_work_state(client: httpx.AsyncClient, session_id: str) -> str:
     plans = await _journal(client, session_id, "plan", 1)
     plan = plans[0].get("content") if plans else None
     if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
-        status: dict[str, str] = {}
-        for entry in await _journal(client, session_id, "status", 100):
-            step = entry.get("step")
-            content = entry.get("content")
-            if isinstance(step, str) and step not in status and isinstance(content, dict):
-                status[step] = str(content.get("status") or "")
+        status = plan.get("step_status")
+        if not isinstance(status, dict):
+            # Older servers do not attach run-scoped statuses. Ignore rows
+            # from before the selected plan rather than restoring stale progress.
+            status = {}
+            position = plans[0].get("position")
+            for entry in await _journal(client, session_id, "status", 100):
+                if isinstance(position, int) and entry.get("position", -1) <= position:
+                    break
+                step = entry.get("step")
+                content = entry.get("content")
+                if isinstance(step, str) and step not in status and isinstance(content, dict):
+                    status[step] = str(content.get("status") or "")
         lines.append(f"Plan: {plan.get('name') or ''}".rstrip())
         for step in plan["steps"]:
             if isinstance(step, dict):
@@ -287,7 +300,8 @@ async def build_context_state_block(
         return ""
     head = (
         f"[Omnigent context after {reason}: the user's own words and the journal state, "
-        "copied verbatim from the session record. Follow the latest request; full history: "
+        "from the session record. User excerpts are verbatim. Retrieve a specific item "
+        "with item_id or page back with older_than using "
         f"sys_session_get_history conversation_id={session_id}.]"
     )
     room = max_chars - len(head)
@@ -312,8 +326,14 @@ async def build_context_state_block(
             return ""
     elif picked and (not rendered or more):
         # Preserve the original and newest instructions when the full list cannot fit.
-        marker = "\n[Read omitted instructions with sys_session_get_history before acting.]"
+        marker = "\n[Earlier instructions are available in the session history. "
+        marker += "Before acting, retrieve missing instructions that could govern the next action."
         priority = picked[:1] + picked[max(1, len(picked) - 2) :]
+        omitted = picked[1 : max(1, len(picked) - 2)]
+        refs = ", ".join(key for _, key, _ in omitted)
+        if refs and len(refs) <= budget // 5:
+            marker += f" Known omitted item IDs: {refs}."
+        marker += "]"
         if budget <= len(marker):
             return ""
         rendered = marker + render_requests(session_id, priority, budget - len(marker))

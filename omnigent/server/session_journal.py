@@ -412,7 +412,10 @@ async def _observe_entry(
 
 
 def _entries_to_responses(
-    store: SessionJournalStore, entries: Sequence[JournalEntry]
+    store: SessionJournalStore,
+    entries: Sequence[JournalEntry],
+    *,
+    include_step_status: bool = False,
 ) -> list[SessionJournalEntry]:
     """Include authoritative legacy graph context even when the page omits replans."""
     responses = [entry_to_response(entry) for entry in entries]
@@ -426,6 +429,11 @@ def _entries_to_responses(
         for response in responses:
             if response.id == latest.id:
                 response.content = {**response.content, "graph_revision": revision}
+                if include_step_status:
+                    (statuses,) = store.plan_step_statuses([latest])
+                    response.content["step_status"] = {
+                        step: entry.content.get("status") for step, entry in statuses.items()
+                    }
     return responses
 
 
@@ -473,11 +481,13 @@ def create_session_journal_router(
         order: Literal["asc", "desc"] = "asc",
         kind: JournalEntryKind | None = None,
         step: str | None = None,
+        include_step_status: bool = False,
     ) -> SessionJournalPage:
         """One page of the session's journal by position; requires read access.
 
         ``after`` continues in the sort order and ``before`` goes against it,
         both taking entry IDs, as for conversation items.
+        ``include_step_status`` attaches the newest plan's run-scoped statuses.
         """
         user_id = get_user_id(request, auth_provider)
 
@@ -499,7 +509,9 @@ def create_session_journal_router(
                     )
                 except ValueError as exc:
                     raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-            return page, _entries_to_responses(store, page.entries)
+            return page, _entries_to_responses(
+                store, page.entries, include_step_status=include_step_status
+            )
 
         page, data = await asyncio.to_thread(_read_page)
         return SessionJournalPage(

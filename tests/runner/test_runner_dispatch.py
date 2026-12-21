@@ -8564,6 +8564,65 @@ async def test_session_peek_returns_chronological_projected_items() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_history_reads_verbatim_from_a_verified_handoff() -> None:
+    from omnigent.runner.tool_dispatch import (
+        _find_handoff_item,
+        _format_async_task_item,
+        _session_get_history_via_rest,
+    )
+
+    original = "Start. " + ("Long report. " * 200) + "Final finding."
+    item_id = "1" * 32
+    item = {
+        "id": item_id,
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": original}],
+    }
+    payload = {
+        "type": "sub_agent",
+        "conversation_id": "child",
+        "status": "completed",
+        "output": original,
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/child/items"
+        selected = request.url.params.get("item_id")
+        if selected is None:
+            assert request.url.params["type"] == "message"
+        else:
+            assert selected == item_id
+        return httpx.Response(200, json={"data": [item], "has_more": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        source_id = await _find_handoff_item(payload, client)
+        assert source_id == item_id
+        preview = _format_async_task_item(payload, source_item_id=source_id)
+        assert f"item_id={item_id}" in preview and original not in preview
+        exact = await _session_get_history_via_rest(
+            {"conversation_id": "child", "item_id": item_id, "content_max_chars": len(original)},
+            client,
+        )
+        assert json.loads(exact)["items"][0]["text"] == original
+        assert await _find_handoff_item({**payload, "output": original + " edit"}, client) is None
+
+        item.update(
+            role="user",
+            content=[
+                {"type": "input_text", "text": "첫째 줄\n"},
+                {"type": "input_text", "text": "  둘째 줄"},
+            ],
+        )
+        exact = await _session_get_history_via_rest(
+            {"conversation_id": "child", "item_id": item_id}, client
+        )
+        assert json.loads(exact)["items"][0]["text"] == "첫째 줄\n  둘째 줄"
+
+
+@pytest.mark.asyncio
 async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None:
     """REST history preserves tool-call/result items and unknown item types."""
     from omnigent.runner.tool_dispatch import _execute_session_query_tool
@@ -8605,7 +8664,7 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
             )
         )
 
-    assert out["items"] == [
+    assert [{k: v for k, v in item.items() if k != "id"} for item in out["items"]] == [
         {
             "type": "function_call",
             "tool": "search",
@@ -8661,7 +8720,7 @@ async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> No
             )
         )
 
-    assert out["items"] == [
+    assert [{k: v for k, v in item.items() if k != "id"} for item in out["items"]] == [
         {"type": "message", "role": "assistant", "text": ""},
         {"type": "message", "role": "assistant", "text": "first second"},
     ]
@@ -8714,7 +8773,7 @@ async def test_session_peek_rest_truncates_tool_call_and_result_windows() -> Non
             )
         )
 
-    assert out["items"] == [
+    assert [{k: v for k, v in item.items() if k != "id"} for item in out["items"]] == [
         {
             "type": "function_call",
             "tool": "search",

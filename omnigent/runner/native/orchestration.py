@@ -6442,14 +6442,23 @@ async def _auto_create_codex_terminal(
         session_id,
         _codex_routing_note,
         _codex_memory_import,
+        _COORDINATOR_CONTEXT_INSTRUCTIONS if _is_managed_root(session_init) else None,
         workspace=workspace,
     )
     # Context upkeep (state block after compaction, failure-only rollover) runs only for
     # sessions under harness controls, keyed on this file.
-    from omnigent.native.context_upkeep import write_compact_window
+    from omnigent.native.context_upkeep import write_compact_window, write_context_state
 
     with contextlib.suppress(OSError):
         write_compact_window(bridge_dir, launch_config.managed_compact_window)
+    if (
+        original_external_session_id is not None
+        and launch_config.external_session_id is not None
+        and server_client is not None
+        and _is_managed_root(session_init)
+    ):
+        with contextlib.suppress(OSError):
+            await write_context_state(server_client, session_id, bridge_dir, reason="resume")
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
@@ -8567,6 +8576,17 @@ async def _antigravity_startup_agent_spec(
             extra={"session_id": session_id},
         )
         return None
+
+
+_COORDINATOR_CONTEXT_INSTRUCTIONS = (
+    "Keep the user's words and constraints as session items. For long work, first read "
+    "the required documents and record the design and checks in the session journal plan "
+    "or a design document linked from it. Record only material decisions and status changes. "
+    "Read only relevant sections and reuse each version. When using sys_os_read, "
+    "request fingerprint and pass its version as if_unchanged for the same range. For verbose "
+    "commands, save complete output to a task artifact and show only the relevant lines. "
+    "Keep worker reports in their sessions and retrieve specific items or text ranges as needed."
+)
 
 
 async def _native_startup_instructions(
@@ -11098,12 +11118,23 @@ async def _auto_create_claude_terminal(
             if _is_managed_worker(session_init) or _is_managed_root(session_init)
             else None,
         )
+    if (
+        resume_external_session_id is not None
+        and server_client is not None
+        and _is_managed_root(session_init)
+        and not launch_metadata.side_chat
+    ):
+        from omnigent.native.context_upkeep import write_context_state
+
+        with contextlib.suppress(OSError):
+            await write_context_state(server_client, session_id, bridge_dir, reason="resume")
     startup_instructions = await _native_startup_instructions(
         agent_spec,
         server_client,
         session_id,
         routed_spawn_note,
         claude_memory_import,
+        _COORDINATOR_CONTEXT_INSTRUCTIONS if _is_managed_root(session_init) else None,
         workspace=workspace,
     )
     given_project_instructions = latest_session_instructions(session_id)

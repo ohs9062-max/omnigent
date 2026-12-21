@@ -26199,6 +26199,23 @@
               ],
               "title": "Type"
             }
+          },
+          {
+            "description": "Read only this item in the authorized session.",
+            "in": "query",
+            "name": "item_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Item Id"
+            }
           }
         ],
         "responses": {
@@ -26241,7 +26258,7 @@
     },
     "/v1/sessions/{session_id}/journal": {
       "get": {
-        "description": "One page of the session's journal by position; requires read access.\n\n`after` continues in the sort order and `before` goes against it,\nboth taking entry IDs, as for conversation items.",
+        "description": "One page of the session's journal by position; requires read access.\n\n`after` continues in the sort order and `before` goes against it,\nboth taking entry IDs, as for conversation items.\n`include_step_status` attaches the newest plan's run-scoped statuses.",
         "operationId": "list_session_journal_v1_sessions__session_id__journal_get",
         "parameters": [
           {
@@ -26349,6 +26366,16 @@
                 }
               ],
               "title": "Step"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_step_status",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Step Status",
+              "type": "boolean"
             }
           }
         ],

@@ -1532,7 +1532,7 @@ def _main_framework_context(
                     encoding="utf-8"
                 )
                 text = "\n\n".join(part for part in (current, text) if part)
-            # After a compaction or rollover, the user's requests and the journal state
+            # After a compaction, rollover, or cold resume, restore the requests and journal state
             # once (left by the forwarder for managed sessions only).
             from omnigent.native.context_upkeep import take_context_state
 

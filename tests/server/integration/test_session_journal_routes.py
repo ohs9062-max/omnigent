@@ -364,6 +364,25 @@ async def test_plans_and_statuses_mark_the_chat_once_each(
     assert markers[3]["added"] == ["Record the video"] and markers[3]["removed"] == []
     statuses = (await client.get(url, params={"kind": "status"}, headers=_headers())).json()
     assert markers[2]["entry_id"] == statuses["data"][-1]["id"]
+    active_plan = await client.get(
+        url,
+        params={"kind": "plan", "order": "desc", "limit": 1, "include_step_status": "true"},
+        headers=_runner(session_id),
+    )
+    assert active_plan.status_code == 200, active_plan.text
+    assert active_plan.json()["data"][0]["content"]["step_status"] == {"deploy": "done"}
+
+    items_url = f"/v1/sessions/{session_id}/items"
+    stored = await client.get(items_url, params={"item_id": items[0].id}, headers=_headers())
+    assert stored.status_code == 200, stored.text
+    assert [item["id"] for item in stored.json()["data"]] == [items[0].id]
+    other_session_id = _session(db_uri)
+    outside = await client.get(
+        f"/v1/sessions/{other_session_id}/items",
+        params={"item_id": items[0].id},
+        headers=_headers(),
+    )
+    assert outside.status_code == 200 and outside.json()["data"] == []
 
 
 async def test_the_runner_appends_and_people_page_the_journal(

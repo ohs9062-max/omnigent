@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -332,6 +333,8 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
     assert set(params["properties"].keys()) == {
         "conversation_id",
         "tail_items",
+        "item_id",
+        "older_than",
         "content_max_chars",
         "content_offset_chars",
     }
@@ -430,6 +433,25 @@ def test_peek_returns_items_chronological(session_fixture: _Fixture) -> None:
     assert items[1]["content"] == "looking at handlers.py"
 
 
+def test_history_retrieves_an_older_item_by_id(session_fixture: _Fixture) -> None:
+    tool = SysSessionGetHistoryTool()
+    sid = session_fixture.child_conv_id
+
+    def invoke(**args: Any) -> dict[str, Any]:
+        return json.loads(
+            tool.invoke(json.dumps({"conversation_id": sid, **args}), session_fixture.ctx)
+        )
+
+    latest = invoke(tail_items=1)
+    assert latest["has_older"]
+    older = invoke(older_than=latest["items"][0]["id"], tail_items=1)
+    assert older["items"][0]["content"] == "find the auth bug"
+    item_id = older["items"][0]["id"]
+    exact = invoke(item_id=item_id, content_offset_chars=9)
+    assert exact["items"][0]["content"] == "auth bug"
+    assert invoke(item_id="missing")["error"] == "item_not_found"
+
+
 def test_peek_projects_tool_call_and_result_items(
     session_fixture: _Fixture,
 ) -> None:
@@ -470,7 +492,7 @@ def test_peek_projects_tool_call_and_result_items(
         )
     )
 
-    assert payload["items"] == [
+    assert [{k: v for k, v in item.items() if k != "id"} for item in payload["items"]] == [
         {
             "role": "assistant",
             "type": "tool_call",
@@ -567,7 +589,7 @@ def test_peek_joins_text_blocks_and_ignores_non_text_blocks(
         )
     )
 
-    assert payload["items"] == [
+    assert [{k: v for k, v in item.items() if k != "id"} for item in payload["items"]] == [
         {
             "role": "assistant",
             "type": "text",

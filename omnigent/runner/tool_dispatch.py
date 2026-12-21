@@ -111,6 +111,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsReadTool,
     SysOsShellTool,
     SysOsWriteTool,
+    versioned_read_result,
 )
 from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
@@ -176,6 +177,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -258,6 +260,8 @@ def _string_mapping(value: object) -> dict[str, str] | None:
 
 
 _INBOX_OUTPUT_MAX_CHARS = 12000
+_HANDOFF_PREVIEW_HEAD_CHARS = 1000
+_HANDOFF_PREVIEW_TAIL_CHARS = 500
 _SUBAGENT_NO_OUTPUT_MARKER = "[System: sub-agent completed with no output]"
 _INBOX_OUTPUT_HEAD_CHARS = 8000
 _INBOX_OUTPUT_TAIL_CHARS = 4000
@@ -6882,7 +6886,7 @@ def _truncate_activity(
     return window + " [truncated]"
 
 
-def _text_from_api_content(content: object) -> str:
+def _text_from_api_content(content: object, *, separator: str = " ") -> str:
     """
     Join the text blocks of an API message ``content`` array.
 
@@ -6897,7 +6901,7 @@ def _text_from_api_content(content: object) -> str:
         for block in content
         if isinstance(block, dict) and isinstance(block.get("text"), str)
     ]
-    return " ".join(parts)
+    return separator.join(parts)
 
 
 def _project_api_item(
@@ -6905,6 +6909,7 @@ def _project_api_item(
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
+    exact: bool = False,
 ) -> _JsonObject:
     """
     Project a REST API conversation item into the compact peek shape.
@@ -6942,11 +6947,13 @@ def _project_api_item(
             "output": _truncate_activity(rendered, max_chars=max_chars, offset_chars=offset_chars),
         }
     if itype == "message":
+        role = _optional_string(item.get("role"))
+        separator = ("" if role == "user" else "\n") if exact else " "
         return {
             "type": "message",
-            "role": _optional_string(item.get("role")),
+            "role": role,
             "text": _truncate_activity(
-                _text_from_api_content(item.get("content")),
+                _text_from_api_content(item.get("content"), separator=separator),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
@@ -8835,7 +8842,7 @@ async def _session_get_history_via_rest(
     may read).
 
     :param args: Parsed tool arguments; requires ``conversation_id``,
-        optional ``tail_items``, ``content_max_chars``, and
+        optional ``item_id``, ``older_than``, ``tail_items``, ``content_max_chars``, and
         ``content_offset_chars``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :returns: JSON peek result, or a JSON error object.
@@ -8845,7 +8852,15 @@ async def _session_get_history_via_rest(
         return json.dumps(
             {"error": "sys_session_get_history requires a non-empty 'conversation_id' string"}
         )
-    tail_items = _clamp_tail_items(args.get("tail_items", _HISTORY_DEFAULT_TAIL))
+    item_id = _optional_string(args.get("item_id"))
+    older_than = _optional_string(args.get("older_than"))
+    if item_id and not (item_id := parse_uuid(item_id)):
+        return json.dumps({"error": "item_not_found", "item_id": args.get("item_id")})
+    if not item_id and older_than and not (older_than := parse_uuid(older_than)):
+        return json.dumps(
+            {"error": "invalid_history_cursor", "older_than": args.get("older_than")}
+        )
+    tail_items = 1 if item_id else _clamp_tail_items(args.get("tail_items", _HISTORY_DEFAULT_TAIL))
     if isinstance(tail_items, str):
         return tail_items
     content_max_chars = _clamp_history_content_chars(
@@ -8860,10 +8875,15 @@ async def _session_get_history_via_rest(
     content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
     if isinstance(content_offset_chars, str):
         return content_offset_chars
+    params: dict[str, int | str] = {"limit": tail_items, "order": "desc"}
+    if item_id:
+        params["item_id"] = item_id
+    elif older_than:
+        params["after"] = older_than
     try:
         resp = await server_client.get(
             f"{_session_url(target_id)}/items",
-            params={"limit": tail_items, "order": "desc"},
+            params=params,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -8872,15 +8892,32 @@ async def _session_get_history_via_rest(
         return json.dumps({"error": "session_not_found", "conversation_id": target_id})
     if resp.status_code in (401, 403):
         return json.dumps({"error": "session_out_of_tree", "conversation_id": target_id})
+    if older_than and resp.status_code == 400:
+        return json.dumps({"error": "invalid_history_cursor", "older_than": older_than})
     if resp.status_code != 200:
         return json.dumps({"error": f"sys_session_get_history returned {resp.status_code}"})
-    data: list[_JsonObject] = resp.json().get("data", [])
+    page = resp.json()
+    data: list[_JsonObject] = page.get("data", [])
+    if item_id and (len(data) != 1 or data[0].get("id") != item_id):
+        return json.dumps({"error": "item_not_found", "item_id": item_id})
     # ``order="desc"`` returns newest-first; reverse to chronological so
     # the LLM reads top-to-bottom (matches the in-process peek).
     items: list[_JsonObject] = [
-        _project_api_item(it, max_chars=content_max_chars, offset_chars=content_offset_chars)
+        {
+            "id": it.get("id"),
+            **_project_api_item(
+                it,
+                max_chars=content_max_chars,
+                offset_chars=content_offset_chars,
+                exact=bool(item_id),
+            ),
+        }
         for it in reversed(data)
     ]
+    if item_id or older_than:
+        return json.dumps(
+            {"conversation_id": target_id, "items": items, "has_older": bool(page.get("has_more"))}
+        )
     meta = await _fetch_peek_meta(target_id, server_client)
     # Load the server's pending-index helpers only when a history tool needs them.
     from omnigent.runtime import pending_elicitations
@@ -8898,6 +8935,7 @@ async def _session_get_history_via_rest(
             "agent": meta.agent,
             "title": meta.title,
             "items": items,
+            "has_older": bool(page.get("has_more")),
         }
     )
 
@@ -10097,6 +10135,7 @@ async def _execute_os_env_tool(
                     lv if (lv := args.get("limit")) is not None else _DEFAULT_READ_LIMIT,
                 ),
             )
+            result = versioned_read_result(result, args)
         elif tool_name == SysOsWriteTool.name():
             _path = cast("str", args.get("path", ""))
             if filesystem_registry is not None and conversation_id is not None:
@@ -10865,6 +10904,11 @@ async def _execute_async_inbox_tool(
             session_inbox,
             server_client=server_client,
             conversation_id=conversation_id,
+            compact_handoffs=(
+                resource_registry is not None
+                and conversation_id is not None
+                and resource_registry.harness_controls_apply(conversation_id)
+            ),
         )
 
     if tool_name == SysCallAsyncTool.name():
@@ -10930,7 +10974,9 @@ def _format_terminal_idle_item(
     return f"[System: inbox item terminal_idle — terminal {source}:{session} is idle]"
 
 
-def _truncate_inbox_output(output: object, *, source_session_id: str | None = None) -> str:
+def _truncate_inbox_output(
+    output: object, *, source_session_id: str | None = None, source_item_id: str | None = None
+) -> str:
     """
     Convert an inbox payload output to bounded text.
 
@@ -10944,31 +10990,40 @@ def _truncate_inbox_output(output: object, *, source_session_id: str | None = No
     :param source_session_id: Session whose transcript holds the full
         text (e.g. a completed sub-agent), or ``None`` when there is
         no session to read back.
+    :param source_item_id: Verified original item for the same output.
     :returns: Text capped for LLM delivery.
     """
     text = output if isinstance(output, str) else str(output)
-    if len(text) <= _INBOX_OUTPUT_MAX_CHARS:
+    # A smaller preview is safe once the complete payload has a stable source.
+    head_chars, tail_chars = (
+        (_HANDOFF_PREVIEW_HEAD_CHARS, _HANDOFF_PREVIEW_TAIL_CHARS)
+        if source_item_id
+        else (_INBOX_OUTPUT_HEAD_CHARS, _INBOX_OUTPUT_TAIL_CHARS)
+    )
+    if len(text) <= (head_chars + tail_chars if source_item_id else _INBOX_OUTPUT_MAX_CHARS):
         return text
+    item_selector = f"item_id={source_item_id}" if source_item_id else "tail_items=1"
     hint = (
         f" — read the full text with sys_session_get_history "
-        f"conversation_id={source_session_id} tail_items=1 "
+        f"conversation_id={source_session_id} {item_selector} "
         f"content_max_chars={min(len(text), _HISTORY_MAX_TOTAL_CHARS)}"
         if source_session_id
         else ""
     )
     # Keep head and tail: a handoff's conclusion is usually at the end.
-    head = text[:_INBOX_OUTPUT_HEAD_CHARS].rstrip()
-    tail = text[-_INBOX_OUTPUT_TAIL_CHARS:].lstrip()
+    head = text[:head_chars].rstrip()
+    tail = text[-tail_chars:].lstrip()
     omitted = len(text) - len(head) - len(tail)
     return f"{head}\n...[truncated {omitted} chars{hint}]...\n{tail}"
 
 
-def _format_async_task_item(payload: _JsonObject) -> str:
+def _format_async_task_item(payload: _JsonObject, *, source_item_id: str | None = None) -> str:
     """
     Render a completed/failed/cancelled async-task inbox payload.
 
     :param payload: Async-task payload with ``handle_id``,
         ``tool_name``, ``status``, ``output`` keys.
+    :param source_item_id: Verified original item for the same output.
     :returns: Human-readable inbox line.
     """
     handle_id = payload.get("handle_id", "unknown")
@@ -10977,7 +11032,9 @@ def _format_async_task_item(payload: _JsonObject) -> str:
     # A sub-agent's full result persists in its own session transcript,
     # so a truncated delivery can point the parent at the retrieval path.
     retrieval_id = _subagent_child_id(payload) if payload.get("type") == "sub_agent" else None
-    output = _truncate_inbox_output(payload.get("output", ""), source_session_id=retrieval_id)
+    output = _truncate_inbox_output(
+        payload.get("output", ""), source_session_id=retrieval_id, source_item_id=source_item_id
+    )
     # An empty completion (e.g. a native child that idled with no assistant
     # text — the runner delivers "" rather than fabricating from stale
     # history) must read as "produced no output", not a dangling
@@ -11271,11 +11328,48 @@ async def _cleanup_drained_subagent_work(
         await _record_subagent_receipt(server_client, child_id, work_id)
 
 
+async def _find_handoff_item(
+    payload: _JsonObject, server_client: httpx.AsyncClient | None
+) -> str | None:
+    """Find a persisted copy of an unchanged completion before shortening its delivery."""
+    child_id = _subagent_child_id(payload)
+    output = payload.get("output")
+    if (
+        server_client is None
+        or child_id is None
+        or payload.get("type") != "sub_agent"
+        or payload.get("status") != "completed"
+        or not isinstance(output, str)
+        or len(output) <= _HANDOFF_PREVIEW_HEAD_CHARS + _HANDOFF_PREVIEW_TAIL_CHARS
+    ):
+        return None
+    try:
+        response = await server_client.get(
+            f"{_session_url(child_id)}/items",
+            params={"type": "message", "order": "desc", "limit": 8},
+            timeout=3.0,
+        )
+        response.raise_for_status()
+        page = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    data = page.get("data") if isinstance(page, dict) else None
+    if not isinstance(data, list):
+        return None
+    for item in data:
+        if not isinstance(item, dict) or item.get("role") != "assistant":
+            continue
+        if _text_from_api_content(item.get("content"), separator="\n") == output:
+            return _optional_string(item.get("id"))
+    return None
+
+
 async def _drain_inbox(
     inbox: asyncio.Queue[_JsonObject] | None,
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
+    compact_handoffs: bool = False,
 ) -> str:
     """
     Non-blocking drain of the per-session inbox queue.
@@ -11287,6 +11381,7 @@ async def _drain_inbox(
     :param server_client: HTTP client pointed at Omnigent server.
     :param conversation_id: Parent session id, e.g.
         ``"conv_parent123"``.
+    :param compact_handoffs: Preview completed results with a verified transcript reference.
     :returns: Formatted string of completed tasks.
     """
     if inbox is None or inbox.empty():
@@ -11321,7 +11416,12 @@ async def _drain_inbox(
                 server_client=server_client,
                 conversation_id=conversation_id,
             )
-            items.append(_format_async_task_item(evaluation.payload))
+            item_id = (
+                await _find_handoff_item(payload, server_client)
+                if compact_handoffs and evaluation.payload is payload
+                else None
+            )
+            items.append(_format_async_task_item(evaluation.payload, source_item_id=item_id))
             if evaluation.retry_original:
                 retry_payloads.append(payload)
             else:

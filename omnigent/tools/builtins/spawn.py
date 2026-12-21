@@ -16,6 +16,7 @@ from omnigent.entities import (
     Conversation,
     ConversationItem,
 )
+from omnigent.errors import StaleCursorError
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
@@ -28,6 +29,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_TITLE_INFIX,
     is_session_closed,
 )
+from omnigent.util.uuid import parse_uuid
 
 # Maximum number of recent conversation items to include in
 # check_sub_agents activity for non-completed sub-agents.
@@ -1219,6 +1221,7 @@ def _project_activity_item(
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
+    exact: bool = False,
 ) -> dict[str, str | None]:
     """
     Project a conversation item into a compact dict.
@@ -1235,6 +1238,7 @@ def _project_activity_item(
     :param max_chars: Maximum characters retained in each content field.
     :param offset_chars: Characters skipped from the start of each
         content field before the window is taken.
+    :param exact: Use the original user text block boundaries for direct reads.
     :returns: A compact dict with ``role``, ``type``, and
         content fields.
     """
@@ -1277,7 +1281,7 @@ def _project_activity_item(
         "role": role,
         "type": "text",
         "content": _truncate(
-            "\n".join(text_parts),
+            ("" if exact and role == "user" else "\n").join(text_parts),
             max_chars=max_chars,
             offset_chars=offset_chars,
         ),
@@ -1711,8 +1715,8 @@ class SysSessionGetHistoryTool(Tool):
             "without sending input. Global read — any session you can "
             "access (not just sub-agents in your spawn tree), bounded "
             "by the server's per-user permission model. Returns the "
-            "tail of conversation items (assistant/user messages, tool "
-            "calls, tool results) in chronological order. Returns "
+            "tail in chronological order. Use item_id to read one stored item "
+            "or older_than to page back from a returned ID. Returns "
             "session_not_found if conversation_id is unknown, or "
             "session_out_of_tree if the server denies read access."
         )
@@ -1742,6 +1746,14 @@ class SysSessionGetHistoryTool(Tool):
                                 "Any session you can access — need "
                                 "not be in your spawn tree."
                             ),
+                        },
+                        "item_id": {
+                            "type": "string",
+                            "description": "Read only this stored item in the session.",
+                        },
+                        "older_than": {
+                            "type": "string",
+                            "description": "Read the page before this item (older items only).",
                         },
                         "tail_items": {
                             "type": "integer",
@@ -1775,7 +1787,7 @@ class SysSessionGetHistoryTool(Tool):
                                 "Characters to skip from the start of each content "
                                 "field before applying content_max_chars. Defaults "
                                 "to 0. To page through one long item, use "
-                                "tail_items=1 and step this by content_max_chars "
+                                "item_id and step this by content_max_chars "
                                 "until the ' [truncated]' suffix disappears."
                             ),
                         },
@@ -1804,8 +1816,22 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(resolution, str):
             return resolution
-        tail_items = _clamp_tail_items(
-            resolution.args.get("tail_items", _HISTORY_DEFAULT_TAIL),
+        item_id = resolution.args.get("item_id")
+        older_than = resolution.args.get("older_than")
+        if item_id and (not isinstance(item_id, str) or not parse_uuid(item_id)):
+            return json.dumps({"error": "item_not_found", "item_id": item_id})
+        if (
+            not item_id
+            and older_than
+            and (not isinstance(older_than, str) or not parse_uuid(older_than))
+        ):
+            return json.dumps({"error": "invalid_history_cursor", "older_than": older_than})
+        tail_items = (
+            1
+            if item_id
+            else _clamp_tail_items(
+                resolution.args.get("tail_items", _HISTORY_DEFAULT_TAIL),
+            )
         )
         if isinstance(tail_items, str):
             return tail_items
@@ -1823,20 +1849,32 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(content_offset_chars, str):
             return content_offset_chars
-        page = resolution.conv_store.list_items(
-            resolution.child.id,
-            limit=tail_items,
-            order="desc",
-        )
-        # ``list_items(order="desc")`` returns newest-first; reverse
-        # to chronological order so the LLM reads top-to-bottom.
+        if item_id:
+            item = resolution.conv_store.get_item(resolution.child.id, item_id)
+            if item is None:
+                return json.dumps({"error": "item_not_found", "item_id": item_id})
+            stored_items = [item]
+            has_more = False
+        else:
+            try:
+                page = resolution.conv_store.list_items(
+                    resolution.child.id, limit=tail_items, order="desc", after=older_than
+                )
+            except StaleCursorError:
+                return json.dumps({"error": "invalid_history_cursor", "older_than": older_than})
+            stored_items = list(reversed(page.data))
+            has_more = page.has_more
         items: list[dict[str, Any]] = [
-            _project_activity_item(
-                item,
-                max_chars=content_max_chars,
-                offset_chars=content_offset_chars,
-            )
-            for item in reversed(page.data)
+            {
+                "id": item.id,
+                **_project_activity_item(
+                    item,
+                    max_chars=content_max_chars,
+                    offset_chars=content_offset_chars,
+                    exact=bool(item_id),
+                ),
+            }
+            for item in stored_items
         ]
         # The server's pending index imports ORM models for workspace scoping.
         from omnigent.runtime import pending_elicitations
@@ -1847,10 +1885,11 @@ class SysSessionGetHistoryTool(Tool):
         # show no sign it needs input. Append the index's outstanding
         # prompts after the stored tail — they are the most recent
         # thing the sub-agent did.
-        items.extend(
-            pending_elicitations.project_for_peek(event)
-            for event in pending_elicitations.snapshot_for(resolution.child.id)
-        )
+        if not item_id and not older_than:
+            items.extend(
+                pending_elicitations.project_for_peek(event)
+                for event in pending_elicitations.snapshot_for(resolution.child.id)
+            )
         labelled = _agent_title_from_conversation(resolution.child)
         return json.dumps(
             {
@@ -1858,6 +1897,7 @@ class SysSessionGetHistoryTool(Tool):
                 "agent": labelled.agent,
                 "title": labelled.title,
                 "items": items,
+                "has_older": has_more,
             }
         )
 

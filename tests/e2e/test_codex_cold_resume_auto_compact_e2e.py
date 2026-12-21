@@ -14,8 +14,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from omnigent.native.context_upkeep import CONTEXT_STATE_FILE, write_context_state
 from tests.e2e._codex_loopback_resume import (
     CANARY_REPLY,
     run_cold_resume_turn,
@@ -88,11 +90,34 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
     child_home = tmp_path / "home"
     for path in (source_home, codex_home, bridge_dir, workspace, child_home):
         path.mkdir()
+    bridge_dir.chmod(0o700)  # The app-server socket directory is private.
     # Keep the real harness from importing the developer's Codex config,
     # login, hooks, or plugins into this isolated native process.
     monkeypatch.setenv("CODEX_HOME", str(source_home))
     codex = shutil.which("codex")
     assert codex is not None
+
+    def session_state(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/items"):
+            items = [_stored_session_items()[0]]
+        elif request.url.params.get("kind") == "plan":
+            items = [
+                {
+                    "content": {
+                        "name": "Run continuity check",
+                        "steps": [{"id": "resume", "name": "Apply remaining user constraints"}],
+                        "step_status": {"resume": "started"},
+                    }
+                }
+            ]
+        else:
+            items = []
+        return httpx.Response(200, json={"data": items, "has_more": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(session_state), base_url="http://server"
+    ) as state_client:
+        assert await write_context_state(state_client, _SESSION_ID, bridge_dir, reason="resume")
 
     await write_cold_resume_rollout(
         _stored_session_items(),
@@ -125,3 +150,8 @@ async def test_native_cold_resume_compacts_history_beyond_the_context_window(
     assert _OUTPUT_MARKER not in turn_input
     # The loopback reply to the compaction request becomes the summary Codex resends.
     assert CANARY_REPLY in turn_input
+    assert not (bridge_dir / CONTEXT_STATE_FILE).exists()
+    assert any(
+        "[started] Apply remaining user constraints" in json.dumps(request)
+        for request in turn.provider_requests
+    )
