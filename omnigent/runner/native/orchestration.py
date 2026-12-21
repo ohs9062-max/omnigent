@@ -1448,6 +1448,11 @@ _WORKER_INSTRUCTION_FILES = {
 }
 # Claude Code ignores a smaller window; Codex reads at most 32 KiB of project docs.
 _CLAUDE_MIN_COMPACT_WINDOW = 100_000
+# Claude compacts this far below its window, and right after a compaction its context sits
+# this far above the starting one (summary, re-attached files and skills). Without both, most
+# of the room is gone before any work: production roots compacted every 2-9 calls (HD-20).
+_CLAUDE_COMPACT_EARLY = 33_000
+_CLAUDE_COMPACT_CARRY = 30_000
 _CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024
 
 
@@ -1521,7 +1526,8 @@ def _worker_auto_compact_window(
     """*window*, or this managed session's own compaction point.
 
     The point is the session's estimated starting context plus :data:`WORKER_COMPACT_ROOM`
-    for a worker, or plus :data:`ROOT_COMPACT_ROOM` for a coordinator (root). An explicit
+    for a worker, or plus :data:`ROOT_COMPACT_ROOM` for a coordinator (root). Claude's also
+    covers what it compacts early and carries over, so the room is really usable. An explicit
     window or "off" wins; sessions without harness controls are unchanged.
     """
     if window is not None or disabled:
@@ -1533,7 +1539,10 @@ def _worker_auto_compact_window(
         point = base + _ROOT_EXTRA_CONTEXT[cli] + ROOT_COMPACT_ROOM
     else:
         return None
-    return max(point, _CLAUDE_MIN_COMPACT_WINDOW) if cli == "claude" else point
+    if cli == "claude":
+        point += _CLAUDE_COMPACT_EARLY + _CLAUDE_COMPACT_CARRY
+        return max(point, _CLAUDE_MIN_COMPACT_WINDOW)
+    return point
 
 
 # Claude Code features a worker never uses but pays for in every call's context: the

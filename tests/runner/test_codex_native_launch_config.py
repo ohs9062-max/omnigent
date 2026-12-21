@@ -865,12 +865,12 @@ def test_worker_window_grows_with_the_sessions_own_instructions(monkeypatch, tmp
         None, envelope, disabled=False, cli="claude", workspace=sub
     )
     assert codex == 17_500 + 10_000 + WORKER_COMPACT_ROOM
-    assert claude == _WORKER_BASE_CONTEXT["claude"] + 30_000 + WORKER_COMPACT_ROOM
-    # Claude Code ignores windows under 100k, so a small Claude worker still gets 100k+.
+    # Claude compacts 33k below its window and restarts 30k above its starting context.
+    assert claude == _WORKER_BASE_CONTEXT["claude"] + 30_000 + WORKER_COMPACT_ROOM + 63_000
     bare = _worker_auto_compact_window(
         None, envelope, disabled=False, cli="claude", workspace=tmp_path / "none"
     )
-    assert bare == max(_WORKER_BASE_CONTEXT["claude"] + WORKER_COMPACT_ROOM, 100_000)
+    assert bare == _WORKER_BASE_CONTEXT["claude"] + WORKER_COMPACT_ROOM + 63_000
 
 
 @pytest.mark.parametrize(
@@ -914,7 +914,7 @@ def test_claude_worker_lean_env_keeps_a_runner_setting(monkeypatch) -> None:
     [
         # A coordinator under harness controls compacts at its base + the root room (HD-18).
         (True, None, None, "codex", 17_500 + 100_000),
-        (True, None, None, "claude", 29_000 + 25_000 + 100_000),
+        (True, None, None, "claude", 29_000 + 25_000 + 100_000 + 63_000),
         (False, None, None, "codex", None),  # opted out (label) or flag off: CLI default
         (None, None, None, "codex", None),  # an older server: roots unchanged
         (True, None, "-worker_token_controls", "codex", None),  # old off switch still works
