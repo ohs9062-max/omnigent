@@ -1939,7 +1939,13 @@ def reconcile_shell_command_state(
             _write_bridge_state_unlocked(bridge_dir, updated)
 
 
-def update_thread_id(bridge_dir: Path, thread_id: str, active_turn_id: str | None = None) -> None:
+def update_thread_id(
+    bridge_dir: Path,
+    thread_id: str,
+    active_turn_id: str | None = None,
+    *,
+    expected: CodexNativeBridgeState | None = None,
+) -> None:
     """
     Update the Codex thread id in bridge state.
 
@@ -1950,10 +1956,13 @@ def update_thread_id(bridge_dir: Path, thread_id: str, active_turn_id: str | Non
     :param thread_id: New Codex thread id, e.g. ``"thread_abc123"``.
     :param active_turn_id: Active turn id for the new thread, e.g.
         ``"turn_abc123"``, or ``None`` when no turn is running yet.
+    :param expected: Require this idle bridge revision for automated recovery.
     :returns: None.
     """
     with _bridge_state_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
+        if expected is not None and state != expected:
+            raise RuntimeError("Codex bridge changed while preparing recovery")
         if state is None:
             return
         _write_bridge_state_unlocked(

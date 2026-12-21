@@ -249,3 +249,71 @@ def test_read_compacted_history_returns_none_for_no_compacted_entry(
     rollout.write_text(_json.dumps({"type": "session_meta", "payload": {"id": "abc"}}) + "\n")
 
     assert fwd._read_compacted_history(rollout) is None
+
+
+@pytest.mark.asyncio
+async def test_managed_compaction_stages_one_snapshot(tmp_path, monkeypatch):
+    from omnigent.native import context_upkeep
+
+    context_upkeep.write_compact_window(tmp_path, 120_000)
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr(context_upkeep, "write_context_state", write)
+    state = fwd._CodexForwarderState()
+    client = AsyncMock(spec=httpx.AsyncClient)
+    client.post.return_value = httpx.Response(200)
+    for _ in range(2):
+        await fwd._handle_event(
+            client,
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event={
+                "method": "item/started",
+                "params": {
+                    "threadId": "thread_1",
+                    "item": {"type": "contextCompaction", "id": "item_c"},
+                },
+            },
+            usage_coalescer=MagicMock(),
+            elicitation_tracker=MagicMock(),
+            forwarder_state=state,
+        )
+    write.assert_awaited_once_with(client, "conv_x", tmp_path, reason="compaction")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", [True, False])
+async def test_rollover_rechecks_idle_bridge_and_preserves_new_input(tmp_path, monkeypatch, race):
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state, update_active_turn_id
+    from omnigent.native import context_upkeep
+
+    bridge = CodexNativeBridgeState("conv_x", "sock", "thread_old", str(tmp_path))
+    write_bridge_state(tmp_path, bridge)
+    context_upkeep.write_compact_window(tmp_path, 120_000)
+    monkeypatch.setattr(
+        "omnigent.native.request_context.build_context_state_block",
+        AsyncMock(return_value="request and journal"),
+    )
+    state = fwd._CodexForwarderState(
+        model="test", developer_instructions_known=True, collaboration_mode="default"
+    )
+
+    async def reply(method, params):
+        if method == "thread/start":
+            if race:
+                update_active_turn_id(tmp_path, "new_input")
+            return {"result": {"thread": {"id": "thread_new"}}}
+        assert method == "turn/start"
+        assert "request and journal" in params["input"][0]["text"]
+        return {"result": {"turn": {"id": "recovery"}}}
+
+    codex = MagicMock(request=AsyncMock(side_effect=reply))
+    params: dict[str, object] = {"turn": {"error": {"codexErrorInfo": "contextWindowExceeded"}}}
+    for _ in range(2):
+        await fwd._recover_failed_compaction(
+            AsyncMock(spec=httpx.AsyncClient), codex, "conv_x", tmp_path, bridge, state, params
+        )
+    current = read_bridge_state(tmp_path)
+    assert current is not None
+    assert current.thread_id == ("thread_old" if race else "thread_new")
+    assert current.active_turn_id == ("new_input" if race else "recovery")
+    assert codex.request.await_count == (1 if race else 2)

@@ -850,6 +850,9 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    #: Compaction window of a session under harness controls, recorded in the bridge for
+    #: the forwarder's context upkeep. ``None`` for any other session.
+    managed_compact_window: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1524,6 +1527,7 @@ def _worker_auto_compact_window(
     disabled: bool,
     cli: str,
     workspace: str | os.PathLike[str] | None,
+    model: str | None = None,
 ) -> int | None:
     """*window*, or this managed session's own compaction point.
 
@@ -1548,7 +1552,15 @@ def _worker_auto_compact_window(
         return None
     if cli == "claude":
         point += _CLAUDE_COMPACT_EARLY
-        return max(point, _CLAUDE_MIN_COMPACT_WINDOW)
+        point = max(point, _CLAUDE_MIN_COMPACT_WINDOW)
+    if model:
+        from omnigent.llms.context_window import find_model_context_window
+
+        capacity = find_model_context_window(model)
+        if capacity and capacity > 0:
+            if cli == "claude" and capacity < _CLAUDE_MIN_COMPACT_WINDOW:
+                return None
+            point = min(point, capacity)
     return point
 
 
@@ -1876,6 +1888,7 @@ async def _codex_native_launch_config(
         disabled=auto_compact_disabled,
         cli="codex",
         workspace=_codex_session_workspace(session_workspace),
+        model=model_override,
     )
     # The configured wrapper's args precede the generated overrides, so an explicit limit
     # there wins.
@@ -1901,6 +1914,9 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        managed_compact_window=(
+            window if _is_managed_worker(session_init) or _is_managed_root(session_init) else None
+        ),
     )
 
 
@@ -6428,6 +6444,12 @@ async def _auto_create_codex_terminal(
         _codex_memory_import,
         workspace=workspace,
     )
+    # Context upkeep (state block after compaction, failure-only rollover) runs only for
+    # sessions under harness controls, keyed on this file.
+    from omnigent.native.context_upkeep import write_compact_window
+
+    with contextlib.suppress(OSError):
+        write_compact_window(bridge_dir, launch_config.managed_compact_window)
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
@@ -11063,10 +11085,11 @@ async def _auto_create_claude_terminal(
         disabled=auto_compact_disabled,
         cli="claude",
         workspace=workspace,
+        model=launch_model,
     )
     # The forwarder's context upkeep (state block after compaction, failure-only rollover)
     # runs only for sessions under harness controls, keyed on this file.
-    from omnigent.harnesses.claude_native.context_upkeep import write_compact_window
+    from omnigent.native.context_upkeep import write_compact_window
 
     with contextlib.suppress(OSError):
         write_compact_window(

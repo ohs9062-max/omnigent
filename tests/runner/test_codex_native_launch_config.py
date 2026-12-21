@@ -959,3 +959,26 @@ def test_claude_root_reset_includes_workspace_instructions(monkeypatch, tmp_path
             )
             == expected
         )
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+@pytest.mark.parametrize("parent", [None, "conv_parent"])
+def test_managed_window_respects_model_capacity(monkeypatch, cli, parent):
+    from omnigent.runner.native.orchestration import _worker_auto_compact_window
+
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    capacity = 128_000 if cli == "claude" else 64_000
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.find_model_context_window", lambda _: capacity
+    )
+    assert (
+        _worker_auto_compact_window(
+            None,
+            _worker_envelope(True, parent),
+            disabled=False,
+            cli=cli,
+            workspace=None,
+            model="test",
+        )
+        == capacity
+    )

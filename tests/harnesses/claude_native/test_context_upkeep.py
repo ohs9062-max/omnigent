@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from omnigent.harnesses.claude_native import context_upkeep as cu
+from omnigent.native import context_upkeep as shared
 
 
 def _context(bridge: Path, tokens: int) -> None:
@@ -42,14 +43,14 @@ async def test_no_window_means_no_upkeep(tmp_path: Path, patched: list[str]) -> 
     _context(tmp_path, 900_000)
     got = await _run(tmp_path, cu.UpkeepState(), pending_compaction_seq=1, last_hook_name="Stop")
     assert got is None and patched == []
-    assert not (tmp_path / cu.CLAUDE_CONTEXT_STATE_FILE).exists()
+    assert not (tmp_path / shared.CONTEXT_STATE_FILE).exists()
 
 
 @pytest.mark.asyncio
 async def test_compaction_leaves_state_once_for_the_compact_hook(
     tmp_path: Path, patched: list[str]
 ) -> None:
-    cu.write_compact_window(tmp_path, 160_000)
+    shared.write_compact_window(tmp_path, 160_000)
     state = cu.UpkeepState()
     assert await _run(tmp_path, state, pending_compaction_seq=7, last_hook_name="PreCompact") == (
         "compaction"
@@ -57,9 +58,9 @@ async def test_compaction_leaves_state_once_for_the_compact_hook(
     assert (
         await _run(tmp_path, state, pending_compaction_seq=7, last_hook_name="PreCompact") is None
     )
-    assert cu.take_context_state(tmp_path, "clear") == ""  # a user's /clear does not take it
-    assert cu.take_context_state(tmp_path, "compact") == "[state compaction]"
-    assert cu.take_context_state(tmp_path, "compact") == ""  # consumed once
+    assert shared.take_context_state(tmp_path, "clear") == ""  # a user's /clear does not take it
+    assert shared.take_context_state(tmp_path, "compact") == "[state compaction]"
+    assert shared.take_context_state(tmp_path, "compact") == ""  # consumed once
     assert patched == []
 
 
@@ -67,7 +68,7 @@ async def test_compaction_leaves_state_once_for_the_compact_hook(
 async def test_rollover_requires_a_confirmed_failure_of_the_latest_compaction(
     tmp_path: Path, patched: list[str]
 ) -> None:
-    cu.write_compact_window(tmp_path, 160_000)
+    shared.write_compact_window(tmp_path, 160_000)
     state = cu.UpkeepState()
     _context(tmp_path, 180_000)  # within 1.3x: compaction is doing its job
     assert await _run(tmp_path, state, pending_compaction_seq=None, last_hook_name="Stop") is None
@@ -112,7 +113,7 @@ async def test_rollover_requires_a_confirmed_failure_of_the_latest_compaction(
         now=1000.0,
     )
     assert got == "rollover" and patched == ["/clear"]
-    assert cu.take_context_state(tmp_path, "clear") == "[state rollover]"
+    assert shared.take_context_state(tmp_path, "clear") == "[state rollover]"
     assert state.failed_compaction_seq is None
     # A new failure inside the cooldown does not restart the pane again.
     state.failed_compaction_seq = 8
@@ -125,3 +126,27 @@ async def test_rollover_requires_a_confirmed_failure_of_the_latest_compaction(
         now=1100.0,
     )
     assert got is None and patched == ["/clear"]
+
+
+@pytest.mark.asyncio
+async def test_failed_clear_discards_snapshot_and_keeps_failure(tmp_path, patched, monkeypatch):
+    shared.write_compact_window(tmp_path, 160_000)
+    _context(tmp_path, 400_000)
+    state = cu.UpkeepState(failed_compaction_seq=7)
+
+    def failed(*args, **kwargs):
+        raise OSError("pane unavailable")
+
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge.inject_slash_command", failed)
+    assert (
+        await _run(
+            tmp_path,
+            state,
+            pending_compaction_seq=None,
+            latest_compaction_seq=7,
+            last_hook_name="Stop",
+        )
+        is None
+    )
+    assert state.failed_compaction_seq == 7
+    assert shared.take_context_state(tmp_path, "clear") == ""

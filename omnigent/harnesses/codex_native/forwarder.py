@@ -801,6 +801,7 @@ class _CodexForwarderState:
     # identical posts when Codex signals completion via both a
     # ``contextCompaction`` item and a ``thread/compacted`` notification.
     compaction_status_posted: str | None = None
+    last_rollover_at: float | None = None
     # Whether the compaction item has already been persisted for the current
     # compaction boundary.  Reset to ``False`` when a new ``"in_progress"``
     # status is posted.
@@ -4288,6 +4289,25 @@ async def _handle_event(
         elif isinstance(item, dict) and item.get("type") == _CODEX_SUBAGENT_ACTIVITY_ITEM_TYPE:
             await _handle_subagent_activity(client, params, item, forwarder_state)
         elif isinstance(item, dict) and item.get("type") == _CODEX_COMPACTION_ITEM_TYPE:
+            if (
+                event_bridge_dir is not None
+                and event_state is not None
+                and event_state.compaction_status_posted != "in_progress"
+            ):
+                from omnigent.native.context_upkeep import (
+                    drop_context_state,
+                    read_compact_window,
+                    write_context_state,
+                )
+
+                if read_compact_window(event_bridge_dir) is not None:
+                    drop_context_state(event_bridge_dir)
+                    try:
+                        await write_context_state(
+                            client, route_session_id, event_bridge_dir, reason="compaction"
+                        )
+                    except OSError:
+                        _logger.warning("Cannot prepare Codex compaction state", exc_info=True)
             # Compaction started mid-turn — show the spinner.
             await _post_compaction_status(
                 client, route_session_id, "in_progress", forwarder_state=event_state
@@ -5783,6 +5803,9 @@ async def _handle_terminal_turn_boundary_inner(
     :param on_status_edge: Optional callback for an observed native status edge.
     :returns: None.
     """
+    compacting = (
+        forwarder_state is not None and forwarder_state.compaction_status_posted == "in_progress"
+    )
     # Reconcile control state before any network-backed output flush. Transcript
     # and status posts retain their original order below, but a slow consumer
     # can no longer leave a completed Codex turn steerable in bridge state.
@@ -5887,16 +5910,94 @@ async def _handle_terminal_turn_boundary_inner(
         and codex_client is not None
         and forwarder_state is not None
     ):
-        await _maybe_handle_plan_implementation_prompt(
-            client,
-            codex_client,
-            session_id=session_id,
-            bridge_dir=bridge_dir,
-            params=params,
-            forwarder_state=forwarder_state,
-        )
+        if (
+            compacting
+            and terminal.edge is not None
+            and terminal.edge.status == "failed"
+            and prepared_bridge is not None
+            and terminal_thread_id == prepared_bridge.thread_id
+        ):
+            await _recover_failed_compaction(
+                client,
+                codex_client,
+                session_id,
+                bridge_dir,
+                prepared_bridge,
+                forwarder_state,
+                params,
+            )
+        else:
+            await _maybe_handle_plan_implementation_prompt(
+                client,
+                codex_client,
+                session_id=session_id,
+                bridge_dir=bridge_dir,
+                params=params,
+                forwarder_state=forwarder_state,
+            )
     if handled:
         await usage_coalescer.flush()
+
+
+async def _recover_failed_compaction(
+    client: httpx.AsyncClient,
+    codex_client: CodexAppServerClient,
+    session_id: str,
+    bridge_dir: Path,
+    bridge: CodexNativeBridgeState,
+    state: _CodexForwarderState,
+    params: _JsonObject,
+) -> None:
+    """Resume only an idle managed thread whose compaction exhausted the context."""
+    from omnigent.native.context_upkeep import (
+        ROLLOVER_COOLDOWN_S,
+        drop_context_state,
+        read_compact_window,
+    )
+    from omnigent.native.request_context import build_context_state_block
+
+    turn = params.get("turn")
+    error = turn.get("error") if isinstance(turn, dict) else None
+    if not isinstance(error, dict) or error.get("codexErrorInfo") != "contextWindowExceeded":
+        return
+    if (
+        bridge.session_id != session_id
+        or bridge.active_turn_id
+        or bridge.pending_shell_command_id
+        or bridge.active_shell_turn_id
+        or state.collaboration_mode != "default"
+        or _default_collaboration_mode(state) is None
+        or read_compact_window(bridge_dir) is None
+    ):
+        return
+    now = asyncio.get_running_loop().time()
+    if state.last_rollover_at is not None and now - state.last_rollover_at < ROLLOVER_COOLDOWN_S:
+        return
+    state.last_rollover_at = now
+    drop_context_state(bridge_dir)
+    block = await build_context_state_block(client, session_id, reason="rollover")
+    if not block or read_bridge_state(bridge_dir) != bridge:
+        return
+    try:
+        response = await codex_client.request(
+            "thread/start", {"model": state.model, "sessionStartSource": "clear"}
+        )
+        result = response.get("result")
+        thread = result.get("thread") if isinstance(result, dict) else None
+        new_id = thread.get("id") if isinstance(thread, dict) else None
+        if not isinstance(new_id, str) or not new_id or new_id == bridge.thread_id:
+            return
+        update_thread_id(bridge_dir, new_id, expected=bridge)
+        state.forwarder_started_thread_id = new_id
+        await _start_plan_implementation_turn(
+            codex_client,
+            bridge_dir=bridge_dir,
+            thread_id=new_id,
+            text="[System: Resume from journal. Verify prior effects before acting.]\n" + block,
+            forwarder_state=state,
+        )
+    except (OSError, RuntimeError, TimeoutError):
+        _logger.warning("Codex context recovery interrupted for %s", session_id, exc_info=True)
 
 
 async def _maybe_drop_safety_blocked_turn(

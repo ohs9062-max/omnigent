@@ -1534,7 +1534,7 @@ def _main_framework_context(
                 text = "\n\n".join(part for part in (current, text) if part)
             # After a compaction or rollover, the user's requests and the journal state
             # once (left by the forwarder for managed sessions only).
-            from omnigent.harnesses.claude_native.context_upkeep import take_context_state
+            from omnigent.native.context_upkeep import take_context_state
 
             try:
                 source = json.loads(payload).get("source") if payload else None

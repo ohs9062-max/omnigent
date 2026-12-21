@@ -312,6 +312,9 @@ async def test_document_gate_uses_native_read_results_before_planning(
         "PostToolUse", {**read, "tool_response": "design requirements"}
     )
     assert (await client.post(url, json=success)).status_code == 200
+    from omnigent.policies.builtins.harness_controls import _session_reads
+
+    _session_reads.pop(session_id, None)
     assert (await client.post(url, json=plan)).json()["result"] == "POLICY_ACTION_ALLOW"
 
 

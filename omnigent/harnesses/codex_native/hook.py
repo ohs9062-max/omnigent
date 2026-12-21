@@ -96,10 +96,42 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "session-context":
+        return _main_session_context(raw_argv[1:])
     print(
         f"omnigent codex hook: unknown subcommand {raw_argv[:1]!r}",
         file=sys.stderr,
     )
+    return 0
+
+
+def _main_session_context(argv: list[str]) -> int:
+    """
+    Hand Codex the session state left for a context reset, once.
+
+    :param argv: CLI argv after the subcommand, e.g. ``["--bridge-dir", "/tmp/x"]``.
+    :returns: Process exit code. Always ``0``.
+    """
+    from omnigent.native.context_upkeep import take_context_state
+
+    parser = argparse.ArgumentParser(prog="session-context")
+    parser.add_argument("--bridge-dir", required=True)
+    bridge_dir = Path(parser.parse_args(argv).bridge_dir)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    # A sub-agent thread shares this hook; the block belongs to the session's own thread.
+    state = read_bridge_state(bridge_dir)
+    thread_id = payload.get("session_id")
+    if state is not None and state.thread_id and thread_id and thread_id != state.thread_id:
+        return 0
+    block = take_context_state(bridge_dir, payload.get("source"))
+    if block:
+        output = {"hookEventName": "SessionStart", "additionalContext": block}
+        print(json.dumps({"hookSpecificOutput": output}))
     return 0
 
 

@@ -7,6 +7,7 @@ rule. New P0 rules are added to ``_RULES`` only; each rule receives the whole po
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import posixpath
@@ -336,28 +337,40 @@ def _read_paths(name: str, args: _Json) -> list[str]:
     return paths if all(not path.startswith("-") for path in paths) else []
 
 
-def _note_reads(event: _Json, conversation_id: str, docs: tuple[str, ...]) -> None:
+def _read_key(conversation_id: str, doc: str) -> str:
+    # A fork inherits policy state but must establish its own read evidence.
+    return "required_doc_" + hashlib.sha256(f"{conversation_id}\0{doc}".encode()).hexdigest()
+
+
+def _note_reads(event: _Json, conversation_id: str, docs: tuple[str, ...]) -> _Json | None:
     request = event.get("request_data")
     data = event["data"]
     if not isinstance(request, dict) or data.get("is_error") or not data.get("result"):
-        return
+        return None
     name, args = _tool_call({"data": request})
     cwd = request.get("cwd")
     cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else ""
     workdir = args.get("workdir", cwd) if name in SHELL_TOOLS else cwd
     if not isinstance(workdir, str) or (not cwd and workdir):
-        return
+        return None
     paths = {
         posixpath.normpath(posixpath.join(cwd, workdir, path)) for path in _read_paths(name, args)
     }
     read = {doc for doc in docs if posixpath.normpath(posixpath.join(cwd, doc)) in paths}
     if not read:
-        return
+        return None
+    persisted = event.get("session_state") or {}
+    updates = [
+        {"key": key, "action": "set", "value": True}
+        for doc in sorted(read)
+        if persisted.get(key := _read_key(conversation_id, doc)) is not True
+    ]
     seen = _session_reads.setdefault(conversation_id, set())
     _session_reads.move_to_end(conversation_id)
     seen.update(read)
     while len(_session_reads) > _READS_KEPT_SESSIONS:
         _session_reads.popitem(last=False)
+    return {"result": "ALLOW", "state_updates": updates} if updates else None
 
 
 def _required_docs_before_long_work(event: _Json) -> _Json | None:
@@ -371,15 +384,20 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
     if not docs:
         return None
     if event["type"] == "tool_result":
-        _note_reads(event, conversation_id, docs)
-        return None
+        return _note_reads(event, conversation_id, docs)
     name, args = _tool_call(event)
     long_work = name in _LONG_WORK_TOOLS or (
         name in SHELL_TOOLS and args.get("run_in_background") is True
     )
     if not long_work:
         return None
-    missing = [doc for doc in docs if doc not in _session_reads.get(conversation_id, ())]
+    persisted = event.get("session_state") or {}
+    missing = [
+        doc
+        for doc in docs
+        if doc not in _session_reads.get(conversation_id, ())
+        and persisted.get(_read_key(conversation_id, doc)) is not True
+    ]
     if not missing:
         return None
     return _decision(
@@ -407,8 +425,7 @@ def harness_controls(event: _Json) -> _Json:
     if not isinstance(event.get("data"), dict):
         return _ALLOW
     if event.get("type") == "tool_result":
-        _required_docs_before_long_work(event)
-        return _ALLOW
+        return _required_docs_before_long_work(event) or _ALLOW
     if event.get("type") != "tool_call":
         return _ALLOW
     for rule in _RULES:

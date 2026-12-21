@@ -68,7 +68,9 @@ def real_user_text(item: object) -> str | None:
     return text
 
 
-async def _items_page(client: httpx.AsyncClient, session_id: str, order: str) -> list[_Json]:
+async def _items_page(
+    client: httpx.AsyncClient, session_id: str, order: str
+) -> tuple[list[_Json], bool]:
     # Short budget: this runs on the spawn and SessionStart paths, which must not stall.
     resp = await wait_out_rate_limits(
         lambda: client.get(
@@ -79,8 +81,11 @@ async def _items_page(client: httpx.AsyncClient, session_id: str, order: str) ->
         budget_s=10.0,
     )
     resp.raise_for_status()
-    data = resp.json().get("data")
-    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    page = resp.json()
+    data = page.get("data")
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError("invalid session message page")
+    return data, bool(page.get("has_more", len(data) >= _ITEMS_SCAN))
 
 
 async def fetch_user_requests(
@@ -96,10 +101,11 @@ async def fetch_user_requests(
         ``[("Original user request", "msg_1", "fix it")]``; empty when there is none.
     :raises httpx.HTTPError: When the server cannot be read.
     """
+    items, more = await _items_page(client, session_id, "asc")
     first = next(
         (
             (str(item.get("id")), text)
-            for item in await _items_page(client, session_id, "asc")
+            for item in items
             if (text := real_user_text(item)) is not None
         ),
         None,
@@ -107,7 +113,11 @@ async def fetch_user_requests(
     if first is None:
         return []
     recent: list[tuple[str, str]] = []
-    for item in await _items_page(client, session_id, "desc"):
+    if more:
+        items, _ = await _items_page(client, session_id, "desc")
+    else:
+        items.reverse()
+    for item in items:
         text = real_user_text(item)
         if text is None:
             continue
@@ -252,7 +262,24 @@ async def build_context_state_block(
     """
     try:
         state = await fetch_work_state(client, session_id)
-        picked = await fetch_user_requests(client, session_id, latest=2)
+        items, more = await _items_page(client, session_id, "desc")
+        if more:
+            first_page, _ = await _items_page(client, session_id, "asc")
+            seen = {item.get("id") for item in first_page if item.get("id")}
+            more = not any(item.get("id") in seen for item in items)
+            items = first_page + [item for item in reversed(items) if item.get("id") not in seen]
+        else:
+            items.reverse()
+        requests = [
+            (str(item.get("id")), text)
+            for item in items
+            if (text := real_user_text(item)) is not None
+        ]
+        picked = [("Earlier user request", key, text) for key, text in requests]
+        if picked:
+            picked[0] = ("Original user request", *requests[0])
+        if len(picked) > 1:
+            picked[-1] = ("Latest user request", *requests[-1])
     except (httpx.HTTPError, ValueError):
         _logger.warning("context state for %s not read", session_id, exc_info=True)
         return ""
@@ -269,7 +296,25 @@ async def build_context_state_block(
     tail = f"\n\n[Work state]\n{state}" if state else ""
     # Keep the request IDs and excerpts visible even when a journal plan is large.
     tail_room = room // 3 if picked else room
+    if reason == "rollover":
+        tail_room = room
     if len(tail) > tail_room:
+        if reason == "rollover":
+            return ""
         marker = "\n[more work state: sys_journal_read]"
         tail = tail[: tail_room - len(marker)] + marker if tail_room > len(marker) else ""
-    return head + render_requests(session_id, picked, room - len(tail)) + tail
+    budget = room - len(tail)
+    if reason == "rollover" and (not picked or more or not state):
+        return ""
+    rendered = render_requests(session_id, picked, budget)
+    if reason == "rollover":
+        if not rendered or any(text not in rendered for _, _, text in picked):
+            return ""
+    elif picked and (not rendered or more):
+        # Preserve the original and newest instructions when the full list cannot fit.
+        marker = "\n[Read omitted instructions with sys_session_get_history before acting.]"
+        priority = picked[:1] + picked[max(1, len(picked) - 2) :]
+        if budget <= len(marker):
+            return ""
+        rendered = marker + render_requests(session_id, priority, budget - len(marker))
+    return head + rendered + tail

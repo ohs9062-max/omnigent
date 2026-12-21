@@ -43,13 +43,15 @@ _JOURNAL = {
 }
 
 
-def _server(fail: bool = False) -> httpx.MockTransport:
+def _server(fail: bool = False, *, items=None) -> httpx.MockTransport:
+    messages = _ITEMS if items is None else items
+
     def handler(request: httpx.Request) -> httpx.Response:
         if fail:
             return httpx.Response(503)
         if request.url.path.endswith("/items"):
             asc = request.url.params.get("order") == "asc"
-            return httpx.Response(200, json={"data": _ITEMS if asc else _ITEMS[::-1]})
+            return httpx.Response(200, json={"data": messages if asc else messages[::-1]})
         if request.url.path.endswith("/journal"):
             return httpx.Response(200, json={"data": _JOURNAL[request.url.params["kind"]]})
         return httpx.Response(404)
@@ -115,3 +117,13 @@ def test_request_excerpt_preserves_goal_and_final_constraint() -> None:
     block = render_requests("conv_a", [("first", "item_a", "goal" + "x" * 5000 + "limit")], 500)
     assert len(block) <= 500
     assert "goal" in block and "truncated" in block and block.endswith("limit")
+
+
+@pytest.mark.asyncio
+async def test_reset_retains_intermediate_constraints_and_refuses_lossy_clear() -> None:
+    items = [_user(f"constraint {i}", f"msg_{i}") for i in range(6)]
+    async with httpx.AsyncClient(transport=_server(items=items), base_url="http://s") as client:
+        block = await build_context_state_block(client, "conv_1", reason="rollover")
+        assert all(f"constraint {i}" in block for i in range(6))
+        items[2] = _user("x" * 5000, "msg_2")
+        assert not await build_context_state_block(client, "conv_1", reason="rollover")

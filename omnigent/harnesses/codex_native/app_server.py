@@ -179,6 +179,8 @@ _CODEX_HOOKS_FILE = "hooks.json"
 # auto-trusts unrelated hooks that the user's symlinked ``config.toml``
 # might declare.
 _POLICY_HOOK_MODULE = "omnigent.harnesses.codex_native.hook"
+# Reads one local file, so only interpreter start-up counts.
+_SESSION_CONTEXT_HOOK_TIMEOUT_SECONDS = 15
 # Codex-side timeout for the policy hook subprocess. A TOOL_CALL/LLM_REQUEST
 # ASK is now resolved server-side: ``POST /policies/evaluate`` parks the gate
 # (URL-based elicitation) until a human answers or the deciding policy's
@@ -3715,7 +3717,8 @@ def _codex_policy_hooks_settings(
 
     Registers one catch-all (no ``matcher``) command hook on
     ``PreToolUse`` (blocks before execution), ``PostToolUse`` (warns
-    after), ``Stop`` (the P0 stop gate), and ``UserPromptSubmit`` (blocks a user prompt
+    after), ``Stop`` (the P0 stop gate), ``SessionStart`` (re-injects session
+    state after a context reset), and ``UserPromptSubmit`` (blocks a user prompt
     before the model sees it — the request-phase gate for native sessions, since
     the server-level ``_evaluate_input_policy`` skips native message
     events). ``mcp__*`` tools are filtered out inside the hook itself,
@@ -3741,14 +3744,50 @@ def _codex_policy_hooks_settings(
     prompt_submit: list[_JsonObject] = [hook]
     if turn_routing:
         prompt_submit.append(_codex_route_turn_hook(bridge_dir, python_executable))
+    from omnigent.native.context_upkeep import read_compact_window
+
+    hooks: _JsonObject = {
+        "PreToolUse": [{"hooks": [hook]}],
+        "PostToolUse": [{"hooks": [hook, observer]}],
+        "UserPromptSubmit": [{"hooks": prompt_submit}],
+        "Stop": [{"hooks": [hook]}],
+    }
+    if read_compact_window(bridge_dir) is not None:
+        hooks["SessionStart"] = [
+            {"hooks": [_codex_session_context_hook(bridge_dir, python_executable)]}
+        ]
+    return {"hooks": hooks}
+
+
+def _codex_session_context_hook(bridge_dir: Path, python_executable: str | None) -> _JsonObject:
+    """
+    Build the ``SessionStart`` entry that re-injects session state after a context reset.
+
+    The forwarder leaves the state block in *bridge_dir* when a compaction or rollover
+    starts; without one the shell guard exits before starting Python.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param python_executable: Python executable for the hook command.
+    :returns: One ``hooks.json`` command-hook entry.
+    """
+    from omnigent.native.context_upkeep import CONTEXT_STATE_FILE
+
+    command = shlex.join(
+        [
+            python_executable or sys.executable,
+            "-I",
+            "-m",
+            _POLICY_HOOK_MODULE,
+            "session-context",
+            "--bridge-dir",
+            str(bridge_dir),
+        ]
+    )
+    state_file = shlex.quote(str(bridge_dir / CONTEXT_STATE_FILE))
     return {
-        "hooks": {
-            "PreToolUse": [{"hooks": [hook]}],
-            "PostToolUse": [{"hooks": [hook, observer]}],
-            "UserPromptSubmit": [{"hooks": prompt_submit}],
-            # The hook itself no-ops unless the server stamped harness controls.
-            "Stop": [{"hooks": [hook]}],
-        }
+        "type": "command",
+        "command": f"if [ ! -e {state_file} ]; then cat >/dev/null; exit 0; fi; {command}",
+        "timeout": _SESSION_CONTEXT_HOOK_TIMEOUT_SECONDS,
     }
 
 
