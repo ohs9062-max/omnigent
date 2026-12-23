@@ -7,6 +7,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import (
     ROUTING_LABEL_KEYS,
     RunnerRouter,
+    file_probe_workspace,
     routing_host_id,
     routing_host_session,
 )
@@ -238,7 +239,16 @@ def test_fork_source_only_routes_side_chats_sharing_the_source_runner(runner_id,
         },
     )
 
-    host_id = routing_host_id(fork, MockConversationStore(source, fork))
+    from typing import cast
+
+    from omnigent.stores import ConversationStore
+
+    store = cast(ConversationStore, MockConversationStore(source, fork))
+    host_id = routing_host_id(fork, store)
+    fork.workspace = "/fork"
+    path, host = file_probe_workspace(fork, store)
+    assert host == host_id
+    assert path == (None if side_chat and host_id is None else "/fork")
 
     assert host_id == ("host_source" if side_chat and runner_id != "runner_different" else None)
     assert fork.host_id is None

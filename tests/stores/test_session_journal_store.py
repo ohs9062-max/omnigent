@@ -1353,3 +1353,64 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created
+
+
+def test_project_handoff_keeps_current_run_evidence(journal: SessionJournalStore) -> None:
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="old", workflow_id=WORKFLOW)
+    _note(journal, "obsolete")
+    plan = journal.append(
+        SESSION, "plan", _plan("a"), idempotency_key="new", workflow_id=WORKFLOW
+    ).entry
+    assert [e.id for e in journal.project_handoff(SESSION)] == [plan.id]
+    status = journal.append(
+        SESSION, "status", {"status": "failed", "text": "blocked"}, step="a", idempotency_key="st"
+    ).entry
+    note = _note(journal, "decision").entry
+    for index in range(9):
+        journal.append(
+            SESSION, "dispatch", {"child": f"c{index}", "agent": "w"}, idempotency_key=f"d{index}"
+        )
+    entries = journal.project_handoff(SESSION)
+    assert len(entries) == 6
+    assert [e.id for e in entries[-3:]] == [note.id, status.id, plan.id]
+    assert [e.content["child"] for e in entries[:3]] == ["c8", "c7", "c6"]
+
+
+def test_project_handoff_does_not_restore_old_status(journal: SessionJournalStore) -> None:
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="p")
+    for status in ("failed", "done"):
+        journal.append(
+            SESSION, "status", {"status": status, "text": status}, step="a", idempotency_key=status
+        )
+    entries = journal.project_handoff(SESSION)
+    assert [e.kind for e in entries] == ["status", "plan"]
+    assert entries[0].content["status"] == "done"
+
+
+def test_project_handoff_skips_removed_steps(journal: SessionJournalStore) -> None:
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="p")
+    journal.append(
+        SESSION, "status", {"status": "failed", "text": "old"}, step="a", idempotency_key="st"
+    )
+    journal.append(SESSION, "plan", _plan("b"), idempotency_key="other")
+    assert [e.kind for e in journal.project_handoff(SESSION)] == ["plan"]
+
+
+@pytest.mark.parametrize("burst", [4, 6])
+def test_project_handoff_recovers_active_failure_after_replan(
+    journal: SessionJournalStore, burst: int
+) -> None:
+    journal.append(SESSION, "plan", _plan("a", "b"), idempotency_key="p")
+    for step, status in (("b", "failed"), ("a", "done")):
+        journal.append(
+            SESSION, "status", {"status": status, "text": status}, step=step, idempotency_key=step
+        )
+    journal.append(SESSION, "plan", _plan("b"), idempotency_key="other")
+    for index in range(burst):
+        journal.append(
+            SESSION, "dispatch", {"child": f"c{index}", "agent": "w"}, idempotency_key=f"d{index}"
+        )
+    entries = journal.project_handoff(SESSION)
+    assert [(e.step, e.content["status"]) for e in entries if e.kind == "status"] == [
+        ("b", "failed")
+    ]

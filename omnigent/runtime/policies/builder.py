@@ -577,11 +577,20 @@ def any_policies_apply(
     # read at build time); a coarse flag check keeps the flag-off fast path free.
     if phase == Phase.TOOL_CALL and harness_controls_apply():
         return True
+    child_spec = _resolve_sub_agent_spec(spec, conversation)
     if (
         phase == Phase.TOOL_RESULT
         and (tool_name is None or tool_name in DOCUMENT_RESULT_TOOLS)
         and conversation is not None
-        and REQUIRED_DOCS_LABEL_KEY in (conversation.labels or {})
+        and (
+            REQUIRED_DOCS_LABEL_KEY in (conversation.labels or {})
+            or any(
+                agent
+                and agent.guardrails
+                and REQUIRED_DOCS_LABEL_KEY in (agent.guardrails.labels or {})
+                for agent in (spec, child_spec)
+            )
+        )
         and harness_controls_apply(conversation.labels)
     ):
         return True
@@ -595,7 +604,6 @@ def any_policies_apply(
         return True
     if spec.guardrails and spec.guardrails.policies:
         return True
-    child_spec = _resolve_sub_agent_spec(spec, conversation)
     if child_spec is not None and child_spec.guardrails and child_spec.guardrails.policies:
         return True
     if default_policies:
@@ -875,6 +883,10 @@ def build_policy_engine(
     # ``sub_agent_name`` is a display label resolve to no spec and are
     # unaffected.
     child_spec = _resolve_sub_agent_spec(spec, conv)
+    child_guardrails = child_spec.guardrails if child_spec is not None else None
+    if child_guardrails and child_guardrails.labels:
+        # The parent schema wins collisions, including label-only child specs.
+        label_defs = {**child_guardrails.labels, **label_defs}
     # Mandatory approval guards, appended even when no guardrails are declared.
     # Chosen from the refreshed row: the scheduled-task review follows its mode.
     required_specs = _required_approval_specs(conv, _session_harness(conv, child_spec or spec))
@@ -895,27 +907,34 @@ def build_policy_engine(
             REQUIRED_DOCS_LABEL_KEY in label_defs
         )
         controls = _HARNESS_CONTROLS_SPEC if has_docs else _CALL_ONLY_CONTROLS
-        if has_docs and conv is not None and conv.workspace:
+        from omnigent.runner.routing import file_probe_workspace
+
+        workspace, script_host = (
+            file_probe_workspace(conv, conversation_store, root=_root_row)
+            if conv is not None
+            else (None, None)
+        )
+        if workspace:
             from omnigent.server.auth import local_single_user_enabled
 
             # Never resolve a remote runner's paths on a multi-user server.
             if local_single_user_enabled():
-                controls = replace(controls, config={"workspace": conv.workspace})
+                local_config = {"workspace": workspace}
+                if script_host:
+                    local_config["script_host_id"] = script_host
+                controls = replace(controls, config=local_config)
+            elif has_docs:
+                # Compare remote paths lexically without enabling local file inspection.
+                controls = replace(controls, config={"document_root": workspace})
         required_specs = (*required_specs, controls)
     if _controls and worker_token_controls_apply():
         required_specs = (*required_specs, _WORKER_ROUTING_SPEC)
     all_policy_specs.extend(required_specs)
-    child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:
         agent_policy_specs = agent_policy_specs + list(child_guardrails.policies)
         all_policy_specs = (
             session_policy_specs + agent_policy_specs + admin_policy_specs + list(required_specs)
         )
-        if child_guardrails.labels:
-            # Child label schemas ADD keys; the parent's schema wins on a
-            # collision so a child cannot loosen a parent-declared label
-            # constraint.
-            label_defs = {**child_guardrails.labels, **label_defs}
     # Session policies are per-conversation, but sub-agents inherit the root
     # conversation's policies so guardrails set on the top-level session (e.g.
     # via sys_add_policy) also govern spawned children. Loaded from the

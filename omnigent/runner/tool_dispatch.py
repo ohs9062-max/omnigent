@@ -10103,6 +10103,15 @@ async def _execute_os_env_tool(
             )
             if invalid is not None:
                 return json_dumps_transport_safe(invalid)
+        background_scope = None
+        track_background = None
+        if (
+            tool_name == SysOsShellTool.name()
+            and resource_registry is not None
+            and conversation_id is not None
+        ):
+            background_scope = resource_registry.background_scope(conversation_id)
+            track_background = background_scope is not None
         model_access = None
         if (
             agent_spec is not None
@@ -10169,6 +10178,7 @@ async def _execute_os_env_tool(
                         additional_read_roots=additional_read_roots,
                         model_access=model_access,
                         disposable_shell=tool_name == SysOsShellTool.name(),
+                        track_background=track_background,
                     )
                 )
                 try:
@@ -10249,28 +10259,26 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
-            if isolated_shell:
-                assert tool_lease is not None and tool_lease.shell_launcher is not None
-                result = await os_env.isolated_shell(
-                    command=cast("str", args.get("command", "")),
-                    timeout=cast("int | None", args.get("timeout")),
-                    launcher=tool_lease.shell_launcher,
-                )
-            else:
-                result = await os_env.shell(
-                    command=cast("str", args.get("command", "")),
-                    timeout=cast("int | None", args.get("timeout")),
-                )
+            try:
+                if isolated_shell:
+                    assert tool_lease is not None and tool_lease.shell_launcher is not None
+                    result = await os_env.isolated_shell(
+                        command=cast("str", args.get("command", "")),
+                        timeout=cast("int | None", args.get("timeout")),
+                        launcher=tool_lease.shell_launcher,
+                    )
+                else:
+                    result = await os_env.shell(
+                        command=cast("str", args.get("command", "")),
+                        timeout=cast("int | None", args.get("timeout")),
+                    )
+            finally:
+                if background_scope is not None and resource_registry is not None:
+                    await resource_registry.note_background(
+                        background_scope, os_env.take_background()
+                    )
         else:
             return f"Error: {tool_name} not implemented"
-        # Only stamped sessions track shell survivors; other calls and sessions add no work.
-        if (
-            tool_name == SysOsShellTool.name()
-            and resource_registry is not None
-            and conversation_id is not None
-            and resource_registry.harness_controls_apply(conversation_id)
-        ):
-            resource_registry.note_background(conversation_id, os_env.take_background())
         # Isolated requests publish an exit status only after their owned lifetimes retire.
         command_exited = (
             isolated_shell

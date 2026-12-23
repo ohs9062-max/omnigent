@@ -724,6 +724,7 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             "type": "message",
             "data": {
                 "role": "user",
+                "origin": "inbox_wake",
                 "content": [{"type": "input_text", "text": notice}],
                 "stable_id": uuid.uuid5(
                     uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
@@ -847,6 +848,7 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
         "type": "message",
         "data": {
             "role": "user",
+            "origin": "inbox_wake",
             "content": [{"type": "input_text", "text": _ANSWERED_NOTICE}],
             "stable_id": uuid.uuid5(
                 uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
@@ -1254,3 +1256,61 @@ def test_new_goal_is_visible_even_with_identical_steps() -> None:
     current = {"content": {"goal_item_id": "b" * 32, "steps": []}}
     assert journal_tools._plan_change(current, previous) == "goal item " + "b" * 32
     assert journal_tools._plan_change(current, current) == "no change"
+
+
+async def test_project_history_is_scoped_and_bounded_markdown() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+        assert request.url.path == f"/v1/sessions/{SESSION}/journal/project"
+        assert request.headers[ORCHESTRATION_SOURCE_HEADER] == SESSION
+        entry = {
+            "position": 2,
+            "kind": "note",
+            "created_at": 123,
+            "content": {"body": "evidence\n## " + "a" * 900},
+        }
+        return httpx.Response(200, json={SESSION: [entry] * 7})
+
+    async with _client(respond) as client:
+        result = await _run(client, "sys_journal_read", {"project_history": True})
+        assert result["sessions"] == 1
+        assert result["markdown"].count("evidence") == 6
+        assert len(result["markdown"]) < 1400
+        assert result["markdown"].count("\n## ") == 1
+        assert "error" in await _run(
+            client, "sys_journal_read", {"project_history": True, "conversation_id": "other"}
+        )
+
+
+async def test_project_handoff_shows_worker_outcome_without_internal_fields() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        entries = [
+            {
+                "position": 3,
+                "kind": "dispatch_result",
+                "content": {
+                    "child": "worker",
+                    "status": "failed",
+                    "disposition": "superseded",
+                    "response_id": "internal-id",
+                },
+            },
+            {
+                "position": 2,
+                "kind": "dispatch",
+                "content": {
+                    "child": "worker",
+                    "title": "Check path",
+                    "file_versions": {"a": "private-hash"},
+                },
+            },
+        ]
+        return httpx.Response(200, json={SESSION: entries})
+
+    async with _client(respond) as client:
+        result = await _run(client, "sys_journal_read", {"project_history": True})
+    text = result["markdown"]
+    assert "Check path" in text and "worker" in text
+    assert "failed" in text and "superseded" in text
+    assert "internal-id" not in text and "private-hash" not in text

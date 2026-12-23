@@ -15,7 +15,11 @@ from typing import Any, TypeAlias
 
 import httpx
 
-from omnigent.entities.session_journal import BLOCKER_INLINE_MAX_CHARS, native_progress_hints
+from omnigent.entities.session_journal import (
+    BLOCKER_INLINE_MAX_CHARS,
+    VERDICT_STATUS,
+    native_progress_hints,
+)
 from omnigent.util.http_retry import wait_out_rate_limits
 
 _logger = logging.getLogger(__name__)
@@ -301,11 +305,15 @@ async def _work_entries(
         progress = plan.get("step_progress")
         if not isinstance(progress, dict):
             progress = {}
+        verdicts = plan.get("step_verdict")
+        if not isinstance(verdicts, dict):
+            verdicts = {}
         status = plan.get("step_status")
         if not isinstance(status, dict):
             # Older servers do not attach run-scoped statuses. Ignore rows
             # from before the selected plan rather than restoring stale progress.
             status = {}
+            verdicts = {}
             position = plans[0].get("position")
             entries, _ = await _journal(client, session_id, "status", 100)
             for entry in entries:
@@ -315,6 +323,7 @@ async def _work_entries(
                 content = entry.get("content")
                 if isinstance(step, str) and step not in status and isinstance(content, dict):
                     status[step] = str(content.get("status") or "")
+                    verdicts[step] = content.get("verdict")
                     if status[step] in ("needs_input", "failed"):
                         blockers[step] = content.get("text")
                     elif status[step] == "started":
@@ -329,6 +338,9 @@ async def _work_entries(
                 current = status.get(step_id) or "pending"
                 target = lines if current in ("started", "needs_input", "failed") else other_steps
                 line = f"- {step_id} [{current}] {step.get('name') or ''}"
+                verdict = verdicts.get(step_id)
+                if isinstance(verdict, str) and VERDICT_STATUS.get(verdict) == current:
+                    line += f" (recorded verdict={verdict})"
                 if current == "started":
                     detail = progress.get(step_id)
                     if isinstance(detail, str) and 0 < len(detail) <= BLOCKER_INLINE_MAX_CHARS:

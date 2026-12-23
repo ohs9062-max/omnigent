@@ -174,6 +174,53 @@ def routing_host_session(
     return None
 
 
+def file_probe_workspace(
+    conv: Conversation,
+    store: ConversationStore | None,
+    *,
+    root: Conversation | None = None,
+) -> tuple[str | None, str | None]:
+    """Pair the nearest compatible worktree with its routing host for local probes.
+
+    Unlike tunnel routing, a missing or cyclic parent cannot fall back to the
+    root: it could hide a remote binding. Reuse a verified root when available.
+    """
+    workspace = conv.workspace
+    current = conv
+    visited = {conv.id}
+    for _ in range(16):
+        if current.host_id:
+            return workspace, current.host_id
+        if current.kind == "default" and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
+            # A side chat borrows the route, never the source's project path.
+            owner = routing_host_session(current, store) if store is not None else None
+            return (workspace, owner.host_id) if owner is not None else (None, None)
+        if not current.parent_conversation_id:
+            return workspace, None
+        parent_id = current.parent_conversation_id
+        if parent_id in visited:
+            return None, None
+        visited.add(parent_id)
+        if root is not None and parent_id == root.id:
+            parent = root
+        elif store is not None:
+            parent = _read_conversation(store, parent_id, ROUTING_LABEL_KEYS)
+        else:
+            return None, None
+        if parent is None or parent.root_conversation_id != conv.root_conversation_id:
+            return None, None
+        if not workspace:
+            if (
+                not current.runner_id
+                or current.runner_id != parent.runner_id
+                or current.project_id not in (None, parent.project_id)
+            ):
+                return None, None
+            workspace = parent.workspace
+        current = parent
+    return (workspace, current.host_id) if current.host_id else (None, None)
+
+
 class RunnerRouter:
     """
     Select runners from the live tunnel registry.

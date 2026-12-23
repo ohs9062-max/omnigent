@@ -554,7 +554,7 @@ def _write_dispatch_journal(
                 if plan:
                     parent = _request_source(store, child)
                     if parent:
-                        versions = snapshot(parent, plan.content["steps"])
+                        versions = snapshot(parent, plan.content["steps"], store)
             kind, content = (
                 "dispatch",
                 {

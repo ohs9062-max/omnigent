@@ -317,6 +317,18 @@ def _snapshot_identities(pid: int) -> dict[int, float]:
     return identities
 
 
+def live_owned_tree(identities: dict[int, float]) -> dict[int, float]:
+    """Include later children only while their recorded parent still matches."""
+    owned: dict[int, float] = {}
+    for pid, stamp in identities.items():
+        if pid <= 1 or pid == os.getpid() or pid in owned or process_create_time(pid) != stamp:
+            continue
+        tree = _snapshot_identities(pid)
+        if tree.get(pid) == stamp and process_create_time(pid) == stamp:
+            owned.update(tree)
+    return owned
+
+
 def _remember_identities(
     process: _ProcessLike,
     identities: dict[int, float],

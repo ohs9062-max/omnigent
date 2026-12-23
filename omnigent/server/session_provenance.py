@@ -91,9 +91,7 @@ def _store_execution_source(session: Conversation, conversations: ConversationSt
         return "unknown"
 
 
-def _harness_controls_stamp(
-    session: Conversation, conversations: ConversationStore | None
-) -> bool:
+def harness_controls_stamp(session: Conversation, conversations: ConversationStore | None) -> bool:
     """Whether harness controls apply to *session*; the flag and own label cost no read."""
     from omnigent.policies.builtins.harness_controls import harness_controls_apply
 
@@ -109,7 +107,7 @@ def _harness_controls_stamp(
         root = (
             conversations.get_conversation(session.root_conversation_id) if conversations else None
         )
-        return harness_controls_apply(session.labels, root.labels if root is not None else None)
+        return root is not None and harness_controls_apply(session.labels, root.labels)
     except Exception:  # An unreadable root leaves the controls off for this launch.
         _logger.warning("harness controls lookup failed for session %s", session.id, exc_info=True)
         return False
@@ -126,7 +124,7 @@ async def with_execution_source(
 
     The runner exports it to every harness launch as ``OMNIGENT_EXECUTION_SOURCE``.
     It is ``"unknown"`` whenever the store is unavailable or the lookup fails. The same
-    envelope carries ``harness_controls`` (the server's per-session decision) when it applies.
+    envelope carries an explicit ``harness_controls`` decision, including opt-outs.
 
     :param payload: A body from
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
@@ -140,14 +138,14 @@ async def with_execution_source(
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if not isinstance(envelope, dict):
         return payload
-    async with store_slots or nullcontext():
-        source = await asyncio.to_thread(_store_execution_source, session, conversations)
-    stamped = {**envelope, "execution_source": source}
-    from omnigent.policies.builtins.harness_controls import harness_controls_apply
 
-    # Flag off or the session opted out: no thread hop and no store read.
-    if harness_controls_apply(session.labels) and await asyncio.to_thread(
-        _harness_controls_stamp, session, conversations
-    ):
-        stamped["harness_controls"] = True
+    def decisions() -> tuple[str, bool]:
+        return _store_execution_source(session, conversations), harness_controls_stamp(
+            session, conversations
+        )
+
+    async with store_slots or nullcontext():
+        source, controls = await asyncio.to_thread(decisions)
+    # Omission is reserved for older servers, whose workers used legacy defaults.
+    stamped = {**envelope, "execution_source": source, "harness_controls": controls}
     return {**payload, SESSION_INIT_PAYLOAD_KEY: stamped}

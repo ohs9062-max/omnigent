@@ -180,8 +180,11 @@ def current_session_instructions(conversation: Conversation) -> str | None:
 def current_session_skills(conversation: Conversation) -> frozenset[str]:
     """The skills the applying providers offer *conversation*, for its skill menu.
 
-    Reads only the providers' skills. A provider that fails is logged and offers none.
+    Provider failures leave other offers and the managed guide independent.
     """
+    from omnigent.server.session_provenance import harness_controls_stamp
+    from omnigent.spec.skill_sources import managed_session_skills
+
     names: set[str] = set()
     for provider in _applying(conversation):
         offered = getattr(provider, "current_skills", None)
@@ -196,7 +199,9 @@ def current_session_skills(conversation: Conversation) -> frozenset[str]:
                 exc_info=True,
                 extra={"session_id": conversation.id},
             )
-    return frozenset(names)
+    return managed_session_skills(
+        frozenset(names), enabled=harness_controls_stamp(conversation, None)
+    )
 
 
 def _skill_names(names: Iterable[object]) -> set[str]:

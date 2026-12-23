@@ -1546,6 +1546,19 @@ def test_stop_gate_blocks_on_server_deny_only_when_stamped(
     assert capsys.readouterr().out == ""
 
 
+def test_interrupted_stop_does_not_consume_the_gate(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HARNESS_CONTROLS", "1")
+    monkeypatch.setattr(
+        codex_native_hook, "_main_stop_gate", lambda *_: pytest.fail("interrupted stop")
+    )
+    assert _run_hook(bridge_dir, {**_STOP, "is_interrupt": True}, monkeypatch) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_stop_gate_failure_lets_codex_stop(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,

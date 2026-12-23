@@ -805,3 +805,44 @@ async def test_codex_bundle_skill_not_duplicated_when_dir_differs_from_name(
     names = resp.json()["available"]
     # Exactly one entry for the skill (no phantom dir-named duplicate).
     assert names.count("triage") + names.count("sra--triage") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal", [True, False])
+@pytest.mark.parametrize("linked", [True, False])
+async def test_record_guide_rechecks_management_and_journal_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: bool, linked: bool
+) -> None:
+    from omnigent.runner.session_instructions import (
+        forget_session_instructions,
+        latest_session_skills,
+        remember_session_skills,
+    )
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    bundle = tmp_path / "bundle"
+    (bundle / "skills").mkdir(parents=True)
+    monkeypatch.setattr(
+        "omnigent.spec.codex_plugin_skills.discover_codex_plugin_skills", lambda *a, **kw: []
+    )
+    name = "project-records"
+    if linked:
+        (bundle / "skills" / name).symlink_to(FRAMEWORK_SKILLS_DIR / name)
+    app = _make_app(bundle, [], "all", harness="codex-native", journal_enabled=journal)
+    session = "conv_record_guide"
+    path = f"/v1/sessions/{session}/skills/resolve"
+    try:
+        async for client in _client(app):
+            remember_session_skills(session, ["setup-project"], harness_controls=True)
+            response = await client.post(path, json={"name": name})
+            assert response.status_code == (200 if journal else 404)
+            if journal:
+                assert "sys_journal_write_note" in response.json()["meta_text"]
+            remember_session_skills(session, None, harness_controls=False)
+            assert latest_session_skills(session) == {"setup-project"}
+            assert (await client.post(path, json={"name": name})).status_code == 404
+            live = await client.post(path, json={"name": name, "session_skills": [name]})
+            assert live.status_code == (200 if journal else 404)
+    finally:
+        forget_session_instructions(session)

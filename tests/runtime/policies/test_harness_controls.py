@@ -159,6 +159,21 @@ def test_fast_path_follows_the_gate(
     assert applies()
 
 
+def _hook_shell(tool: str, command: str) -> dict[str, object]:
+    from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
+
+    args = (
+        {"cmd": command, "workdir": "/repo/src"}
+        if tool == "exec_command"
+        else {"command": command}
+    )
+    request = hook_payload_to_evaluation_request(
+        "PreToolUse", {"tool_name": tool, "tool_input": args, "cwd": "/repo/src"}
+    )
+    assert request is not None
+    return {"type": "tool_call", "data": request["event"]["data"]}
+
+
 def _shell(command: str) -> dict[str, object]:
     return {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}
 
@@ -200,8 +215,9 @@ def _shell(command: str) -> dict[str, object]:
         "pnpm add -g x",
     ],
 )
-def test_shell_rule_asks_for_approval_required_actions(command: str) -> None:
-    decision = harness_controls(_shell(command))
+@pytest.mark.parametrize("tool", ["Bash", "exec_command"])
+def test_shell_rule_asks_for_approval_required_actions(command: str, tool: str) -> None:
+    decision = harness_controls(_hook_shell(tool, command))
     assert decision["result"] == "ASK", command
     assert "\n" not in decision["reason"]
 
@@ -241,8 +257,9 @@ def test_git_operations_require_approval(command: str) -> None:
         "git -C dir push origin '+HEAD:main'",
     ],
 )
-def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None:
-    assert harness_controls(_shell(command))["result"] == "DENY", command
+@pytest.mark.parametrize("tool", ["Bash", "exec_command"])
+def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str, tool: str) -> None:
+    assert harness_controls(_hook_shell(tool, command))["result"] == "DENY", command
 
 
 @pytest.mark.parametrize(
@@ -274,8 +291,9 @@ def test_shell_rule_denies_hook_bypass_and_main_force_push(command: str) -> None
         "ls -la",
     ],
 )
-def test_shell_rule_allows_everything_else(command: str) -> None:
-    assert harness_controls(_shell(command))["result"] == "ALLOW", command
+@pytest.mark.parametrize("tool", ["Bash", "exec_command"])
+def test_shell_rule_allows_everything_else(command: str, tool: str) -> None:
+    assert harness_controls(_hook_shell(tool, command))["result"] == "ALLOW", command
 
 
 def test_shell_rule_only_reads_shell_tools_and_string_commands() -> None:
@@ -583,3 +601,419 @@ def test_document_ranges_preserve_blank_lines_and_reject_inconsistent_counts() -
         event["data"] = {"result": {"content": "a\u2028b", "returned_lines": count}}
         evidence = harness_controls(event)["state_updates"][0]["value"]
         assert evidence.get("lines") == lines
+
+
+def test_exec_background_requires_declared_docs_before_launch() -> None:
+    args: dict[str, object] = {
+        "cmd": "make train",
+        "run_in_background": True,
+        "workdir": "/repo/src",
+    }
+    assert _call("conv_nested_bg", "exec_command", args, "AGENTS.md")["result"] == "DENY"
+    assert _call("conv_nested_bg", "exec_command", args, None)["result"] == "ALLOW"
+    args["cmd"] = "git push origin feature"
+    assert _call("conv_nested_bg", "exec_command", args, "AGENTS.md")["result"] == "DENY"
+    assert _call("conv_nested_bg", "exec_command", args, None)["result"] == "ASK"
+
+
+@pytest.mark.parametrize("local", [True, False])
+async def test_local_script_chain_in_managed_tree(
+    tmp_path, conversation_store, monkeypatch, local
+):
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1" if local else "0")
+    spec = _spec(tmp_path)
+    folder = tmp_path / "src"
+    folder.mkdir()
+    (folder / "job.sh").write_text("python3 task.py\n")
+    (folder / "task.py").write_text(
+        "import subprocess\nsubprocess.run(['git', 'push', '--force', 'origin', 'main'])"
+    )
+    parent = conversation_store.create_conversation(workspace=str(tmp_path))
+    child = conversation_store.create_conversation(
+        workspace=str(tmp_path), parent_conversation_id=parent.id
+    )
+    for conv in (parent, child):
+        engine = build_policy_engine(
+            spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+        )
+        for name, arguments in (
+            ("Bash", {"command": "cd src && bash job.sh"}),
+            ("exec_command", {"cmd": "./job.sh", "workdir": str(folder)}),
+            ("sys_os_shell", {"command": "cd src && sh job.sh"}),
+        ):
+            decision = await _decide(engine, {"name": name, "arguments": arguments})
+            assert decision == (PolicyAction.DENY if local else PolicyAction.ALLOW)
+
+
+def test_script_scope_versions_and_cycles(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    job = root / "job.sh"
+    event = _shell("bash job.sh")
+    config = {"workspace": str(root)}
+    job.write_text("bash job.sh\n# git push\necho hello\n")
+    assert harness_controls(event, config)["result"] == "ALLOW"
+    job.write_text("git push origin feature\n")
+    assert harness_controls(event, config)["result"] == "ASK"
+    monkeypatch.setattr("omnigent.host.identity.load_host_identity_if_present", lambda: None)
+    assert harness_controls(event, {**config, "script_host_id": "remote"})["result"] == "ALLOW"
+    assert harness_controls(_shell("cat job.sh"), config)["result"] == "ALLOW"
+    outside = tmp_path / "other.sh"
+    outside.write_text("git push origin feature\n")
+    (root / "link.sh").symlink_to(outside)
+    for cmd in ("bash link.sh", "sh ../other.sh"):
+        assert harness_controls(_shell(cmd), config)["result"] == "ALLOW"
+
+
+def test_python_script_keyword_argv_and_unused_function(tmp_path):
+    path = tmp_path / "job.py"
+    event = _shell("python3 job.py")
+    config = {"workspace": str(tmp_path)}
+    source = "import subprocess\ndef publish():\n"
+    source += "    subprocess.run(args=['git', 'push', 'origin', 'feature'])\n"
+    path.write_text(source)
+    assert harness_controls(event, config)["result"] == "ALLOW"
+    path.write_text(source + "publish()\n")
+    assert harness_controls(event, config)["result"] == "ASK"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("Read", {"file_path": "../guide.md"}),
+        ("Bash", {"command": "cat ../guide.md"}),
+        ("exec_command", {"cmd": "head guide.md", "workdir": ".."}),
+        ("sys_os_read", {"path": "../guide.md"}),
+    ],
+)
+def test_nested_document_evidence_is_workspace_relative(
+    tmp_path: Path, tool: str, args: dict[str, str]
+) -> None:
+    import json
+
+    guide = tmp_path / "guide.md"
+    guide.write_text("root")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / guide.name).write_text("other")
+    config = {"workspace": str(tmp_path)}
+    state = {}
+    event = {
+        "context": {"conversation_id": "nested", "labels": {"omnigent.required_docs": guide.name}},
+        "session_state": state,
+        "type": "tool_result",
+        "request_data": {
+            "name": "Read",
+            "arguments": {"file_path": guide.name},
+            "cwd": str(nested),
+        },
+        "data": {"result": "other"},
+    }
+    assert not harness_controls(event, config).get("state_updates")
+    event["request_data"] = {"name": tool, "arguments": args, "cwd": str(nested)}
+    body = json.dumps({"content": "root"}) if tool == "sys_os_read" else "root"
+    event["data"] = {"result": body}
+    (read,) = harness_controls(event, config)["state_updates"]
+    state[read["key"]] = read["value"]
+    assert read["value"]["version"]
+    event["request_data"] = {
+        "name": "Edit",
+        "arguments": {"file_path": guide.name},
+        "cwd": str(nested),
+    }
+    assert not harness_controls(event, config).get("state_updates")
+    event["request_data"]["arguments"] = {"file_path": "../guide.md"}
+    (expired,) = harness_controls(event, config)["state_updates"]
+    assert expired["value"] is False
+
+
+def test_remote_document_does_not_stat_local_twin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setattr(
+        "omnigent.host.identity.load_host_identity_if_present",
+        lambda: HostIdentity(host_id="a" * 32, name="local"),
+    )
+    (tmp_path / "guide.md").write_text("local")
+    event = {
+        "context": {"conversation_id": "host", "labels": {"omnigent.required_docs": "guide.md"}},
+        "session_state": {},
+        "type": "tool_result",
+        "request_data": {"name": "Read", "arguments": {"file_path": "guide.md"}},
+        "data": {"result": "remote"},
+    }
+    config = {"workspace": str(tmp_path), "script_host_id": "b" * 32}
+    (read,) = harness_controls(event, config)["state_updates"]
+    assert read["value"]["version"] is None
+    config["script_host_id"] = "a" * 32
+    (local,) = harness_controls(event, config)["state_updates"]
+    assert local["value"]["version"]
+
+
+@pytest.mark.parametrize("reader", ["cat jump/../guide.md", "head jump/../guide.md guide2.md"])
+def test_symlink_parent_cannot_credit_another_document(tmp_path: Path, reader: str) -> None:
+    (tmp_path / "guide.md").write_text("root")
+    (tmp_path / "elsewhere/sub").mkdir(parents=True)
+    (tmp_path / "elsewhere/guide.md").write_text("other")
+    (tmp_path / "jump").symlink_to(tmp_path / "elsewhere/sub")
+    body = (
+        "other"
+        if reader.startswith("cat")
+        else ("==> jump/../guide.md <==\nother\n\n==> guide2.md <==\nsecond\n")
+    )
+    event = {
+        "context": {"conversation_id": "link", "labels": {"omnigent.required_docs": "guide.md"}},
+        "type": "tool_result",
+        "request_data": {"name": "Bash", "arguments": {"command": reader}},
+        "data": {"result": body},
+    }
+    assert not harness_controls(event, {"workspace": str(tmp_path)}).get("state_updates")
+
+
+@pytest.mark.parametrize("child", [False, True])
+async def test_spec_required_docs_on_first_result(
+    conversation_store: SqlAlchemyConversationStore, child: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spec.types import GuardrailsSpec, LabelDef
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    guards = GuardrailsSpec(labels={"omnigent.required_docs": LabelDef(initial="guide.md")})
+    spec = AgentSpec(spec_version=1, name="leaf", guardrails=guards)
+    conv = conversation_store.create_conversation()
+    if child:
+        spec = AgentSpec(spec_version=1, name="root", sub_agents=[spec])
+        conv = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=conv.id, sub_agent_name="leaf"
+        )
+    applies = any_policies_apply(
+        spec=spec,
+        conversation_id=conv.id,
+        default_policies=None,
+        policy_store=None,
+        phase=Phase.TOOL_RESULT,
+        tool_name="Read",
+        conversation=conv,
+    )
+    engine = build_policy_engine(
+        spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+    )
+    await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_RESULT,
+            tool_name="Read",
+            request_data={"name": "Read", "arguments": {"file_path": "guide.md"}},
+            content={"result": "guide"},
+        )
+    )
+    assert applies and any(k.startswith("required_doc_") for k in engine.session_state)
+
+
+async def test_remote_document_uses_workspace_even_without_local_stat(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    conv = conversation_store.create_conversation(
+        workspace="/repo", labels={"omnigent.required_docs": "guide.md"}
+    )
+    engine = build_policy_engine(
+        spec=AgentSpec(spec_version=1, name="test"),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    for path, expected in (("guide.md", False), ("../guide.md", True)):
+        await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_RESULT,
+                tool_name="Read",
+                request_data={
+                    "name": "Read",
+                    "arguments": {"file_path": path},
+                    "cwd": "/repo/sub",
+                },
+                content={"result": "guide"},
+            )
+        )
+        evidence = [v for k, v in engine.session_state.items() if k.startswith("required_doc_")]
+        assert bool(evidence) == expected
+        if expected:
+            assert evidence[0]["version"] is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("Bash", {"command": "cd sub && bash ../job.sh"}),
+        ("exec_command", {"cmd": "../job.sh", "workdir": "sub"}),
+        ("sys_os_shell", {"command": "cd sub && python3 ../job.py"}),
+    ],
+)
+def test_script_parent_inside_project(tmp_path: Path, tool: str, args: dict[str, str]) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "job.sh").write_text("git push origin feature")
+    (tmp_path / "job.py").write_text("import os\nos.system('git push origin feature')")
+    event = {"type": "tool_call", "data": {"name": tool, "arguments": args}}
+    assert harness_controls(event, {"workspace": str(tmp_path)})["result"] == "ASK"
+
+
+def test_script_parent_requires_real_directories_inside_root(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "job.sh").write_text("git push origin feature")
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    for name in ("link/../", "missing/../", "job.sh/../", "../workspace/"):
+        result = harness_controls(_shell(f"sh {name}job.sh"), {"workspace": str(root)})
+        assert result["result"] == "ALLOW"
+
+
+def test_same_launcher_in_two_subtrees_uses_each_workdir(tmp_path: Path, monkeypatch) -> None:
+    from omnigent.policies.builtins import _local_scripts
+
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text("sh task.sh")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "task.sh").write_text("echo ok")
+    (sub / "task.sh").write_text("git push --force origin main")
+    reads = []
+    original = _local_scripts._source
+
+    def track(root, path):
+        reads.append(path)
+        return original(root, path)
+
+    monkeypatch.setattr(_local_scripts, "_source", track)
+    result = harness_controls(
+        _shell(f"sh launch.sh && cd sub && sh {launcher}"), {"workspace": str(tmp_path)}
+    )
+    assert result["result"] == "DENY"
+    assert reads.count(launcher) == 1
+
+
+@pytest.mark.parametrize(
+    ("runner", "explicit_workspace", "remote", "expected"),
+    [
+        ("shared", False, False, PolicyAction.ASK),
+        ("shared", True, False, PolicyAction.DENY),
+        ("other", False, False, PolicyAction.ALLOW),
+        (None, False, False, PolicyAction.ALLOW),
+        ("shared", False, True, PolicyAction.ALLOW),
+        ("shared", True, True, PolicyAction.ALLOW),
+    ],
+)
+async def test_runner_bound_child_uses_only_its_effective_workspace(
+    tmp_path: Path, conversation_store, monkeypatch, runner, explicit_workspace, remote, expected
+) -> None:
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setattr(
+        "omnigent.host.identity.load_host_identity_if_present",
+        lambda: HostIdentity(host_id="a" * 32, name="local"),
+    )
+    other = tmp_path / "worktree"
+    other.mkdir()
+    (tmp_path / "job.sh").write_text("git push origin feature")
+    (other / "job.sh").write_text("git push --force origin main")
+    root = conversation_store.create_conversation(
+        workspace=str(tmp_path), runner_id="shared", host_id=("b" if remote else "a") * 32
+    )
+    child = conversation_store.create_conversation(
+        parent_conversation_id=root.id,
+        runner_id=runner,
+        workspace=str(other) if explicit_workspace else None,
+    )
+    engine = build_policy_engine(
+        spec=_spec(tmp_path), conversation_id=child.id, conversation_store=conversation_store
+    )
+    assert (
+        await _decide(engine, {"name": "Bash", "arguments": {"command": "bash job.sh"}})
+        == expected
+    )
+
+
+async def test_runner_bound_worker_keeps_own_read_and_uses_root_file_version(
+    tmp_path: Path, conversation_store, monkeypatch
+) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    doc = tmp_path / "rules.md"
+    doc.write_text("first")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    labels = {"omnigent.required_docs": doc.name}
+    root = conversation_store.create_conversation(
+        workspace=str(tmp_path), runner_id="r", labels=labels
+    )
+    worker = conversation_store.create_conversation(
+        parent_conversation_id=root.id, runner_id="r", labels=labels
+    )
+    spec = _spec(tmp_path)
+
+    def engine(cid):
+        return build_policy_engine(
+            spec=spec, conversation_id=cid, conversation_store=conversation_store
+        )
+
+    await engine(worker.id).evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_RESULT,
+            tool_name="Read",
+            request_data={
+                "name": "Read",
+                "cwd": str(nested),
+                "arguments": {"file_path": "../rules.md"},
+            },
+            content={"result": "first"},
+        )
+    )
+    plan: dict[str, object] = {"name": "sys_journal_write_plan", "arguments": {}}
+    assert await _decide(engine(worker.id), plan) == PolicyAction.ALLOW
+    assert await _decide(engine(root.id), plan) == PolicyAction.DENY
+    doc.write_text("changed")
+    assert await _decide(engine(worker.id), plan) == PolicyAction.DENY
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("remote", [True, False])
+async def test_grandchild_uses_nearest_worker_host_and_worktree(
+    tmp_path: Path, conversation_store, monkeypatch, explicit, remote
+) -> None:
+    from omnigent.host.identity import HostIdentity
+    from omnigent.server.verification_files import snapshot
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setattr(
+        "omnigent.host.identity.load_host_identity_if_present",
+        lambda: HostIdentity(host_id="a" * 32, name="local"),
+    )
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (tmp_path / "job.sh").write_text("echo root")
+    (worktree / "job.sh").write_text("git push --force origin main")
+    root = conversation_store.create_conversation(
+        workspace=str(tmp_path), runner_id="root-runner", host_id="a" * 32
+    )
+    worker = conversation_store.create_conversation(
+        parent_conversation_id=root.id,
+        workspace=str(worktree),
+        runner_id="worker",
+        host_id=("b" if remote else "a") * 32,
+    )
+    grandchild = conversation_store.create_conversation(
+        parent_conversation_id=worker.id,
+        runner_id="worker",
+        workspace=str(worktree) if explicit else None,
+    )
+    engine = build_policy_engine(
+        spec=_spec(tmp_path), conversation_id=grandchild.id, conversation_store=conversation_store
+    )
+    action = await _decide(engine, {"name": "Bash", "arguments": {"command": "bash job.sh"}})
+    assert action == (PolicyAction.ALLOW if remote else PolicyAction.DENY)
+    steps = [{"id": "check", "verify_files": ["job.sh"]}]
+    assert snapshot(grandchild, steps, conversation_store) == snapshot(worker, steps)

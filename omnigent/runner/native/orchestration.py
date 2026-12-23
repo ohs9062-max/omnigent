@@ -24,7 +24,7 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeGuard
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -1520,6 +1520,23 @@ def _is_managed_root(session_init: RunnerSessionInitEnvelope | None) -> bool:
     )
 
 
+def _compact_role(
+    session_init: RunnerSessionInitEnvelope | None,
+    registry: SessionResourceRegistry | None = None,
+    session_id: str = "",
+) -> Literal["worker", "root"] | None:
+    """Restore only the accepted management role after the launch snapshot expires."""
+    if session_init is not None:
+        if _is_managed_worker(session_init):
+            return "worker"
+        return "root" if _is_managed_root(session_init) else None
+    if not isinstance(registry, SessionResourceRegistry):
+        return None
+    from omnigent.policies.builtins.worker_routing import worker_token_controls_apply
+
+    return registry.managed_role(session_id) if worker_token_controls_apply() else None
+
+
 def _workspace_codex_worker_model(workspace: Path, catalog: list[_JsonObject]) -> str | None:
     """Use a workspace preference only for a model listed by this Codex login."""
     import tomllib
@@ -1558,6 +1575,7 @@ def _worker_auto_compact_window(
     cli: str,
     workspace: str | os.PathLike[str] | None,
     model: str | None = None,
+    relaunch_role: Literal["worker", "root"] | None = None,
 ) -> int | None:
     """*window*, or this managed session's own compaction point.
 
@@ -1568,18 +1586,19 @@ def _worker_auto_compact_window(
     """
     if window is not None or disabled:
         return window
+    role = _compact_role(session_init) if session_init is not None else relaunch_role
+    if not role:
+        return None
     base = _WORKER_BASE_CONTEXT[cli] + _workspace_instruction_tokens(workspace, cli)
-    if _is_managed_worker(session_init):
+    if role == "worker":
         point = base + WORKER_COMPACT_ROOM
         if cli == "claude":
             point += _CLAUDE_WORKER_CARRY
-    elif _is_managed_root(session_init):
+    else:
         start = base + _ROOT_EXTRA_CONTEXT[cli]
         if cli == "claude":
             start = max(start, _CLAUDE_ROOT_RESET_CONTEXT)
         point = start + ROOT_COMPACT_ROOM
-    else:
-        return None
     if cli == "claude":
         point += _CLAUDE_COMPACT_EARLY
         point = max(point, _CLAUDE_MIN_COMPACT_WINDOW)
@@ -1604,13 +1623,18 @@ _CLAUDE_WORKER_LEAN_ENV = {
 }
 
 
-def _claude_worker_lean_env(session_init: RunnerSessionInitEnvelope | None) -> dict[str, str]:
+def _claude_worker_lean_env(
+    session_init: RunnerSessionInitEnvelope | None,
+    *,
+    relaunch_role: Literal["worker", "root"] | None = None,
+) -> dict[str, str]:
     """Env that trims a managed Claude worker's starting context.
 
     Roots get nothing, as does every session with worker token controls off; a value set in
     the runner's environment wins.
     """
-    if not _is_managed_worker(session_init):
+    role = _compact_role(session_init) if session_init is not None else relaunch_role
+    if role != "worker":
         return {}
     return {k: v for k, v in _CLAUDE_WORKER_LEAN_ENV.items() if k not in os.environ}
 
@@ -1773,6 +1797,7 @@ async def _codex_native_launch_config(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     session_init: RunnerSessionInitEnvelope | None = None,
+    registry: SessionResourceRegistry | None = None,
     auto_compact_window: int | None = None,
     auto_compact_disabled: bool = False,
 ) -> _CodexNativeLaunchConfig:
@@ -1908,6 +1933,7 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
+    role = _compact_role(session_init, registry, session_id)
     window = _worker_auto_compact_window(
         auto_compact_window_for_launch(
             labels if isinstance(labels, dict) else None,
@@ -1915,6 +1941,7 @@ async def _codex_native_launch_config(
             requested_off=auto_compact_disabled,
         ),
         session_init,
+        relaunch_role=role,
         disabled=auto_compact_disabled,
         cli="codex",
         workspace=_codex_session_workspace(session_workspace),
@@ -1944,9 +1971,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
-        managed_compact_window=(
-            window if _is_managed_worker(session_init) or _is_managed_root(session_init) else None
-        ),
+        managed_compact_window=window if role else None,
     )
 
 
@@ -2395,8 +2420,16 @@ async def _auto_create_opencode_terminal(
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
-    if (session_instructions := latest_session_instructions(session_id)) is not None:
-        agents_md = "\n\n".join(part for part in (agents_md, session_instructions) if part)
+    agents_md = "\n\n".join(
+        part
+        for part in (
+            agents_md,
+            _record_instructions(None, agent_spec, resource_registry, session_id),
+            _report_instructions(resource_registry, session_id),
+            latest_session_instructions(session_id),
+        )
+        if part
+    )
     instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
     config = build_opencode_config(
         model=model_override,
@@ -3352,7 +3385,12 @@ async def _auto_create_pi_terminal(
         if system_prompt_mode == "replace" and raw_author_instructions(pi_spec) is None:
             raise ValueError("system_prompt_mode='replace' requires non-empty instructions")
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        _record_instructions(None, agent_spec, resource_registry, session_id),
+        _report_instructions(resource_registry, session_id),
+        workspace=workspace,
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
@@ -4691,6 +4729,8 @@ async def _auto_create_devin_terminal(
     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
     preamble = (
         build_native_startup_instructions(None if rule_is_live else spec),
+        _record_instructions(None, agent_spec, resource_registry, session_id),
+        _report_instructions(resource_registry, session_id),
         latest_session_instructions(session_id),
     )
     write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
@@ -5809,6 +5849,8 @@ async def _link_codex_framework_skills(
     server_client: httpx.AsyncClient | None,
     codex_home: Path,
     skills_filter: str | list[str],
+    session_init: RunnerSessionInitEnvelope | None = None,
+    registry: SessionResourceRegistry | None = None,
 ) -> None:
     """Reconcile the bundle's and the per-bridge Codex home's skill links.
 
@@ -5825,14 +5867,26 @@ async def _link_codex_framework_skills(
         _codex_home_config_source_from_env,
         populate_codex_skills_from_bundle,
     )
+    from omnigent.spec.skill_sources import (
+        FRAMEWORK_SKILLS_DIR,
+        SESSION_FRAMEWORK_SKILLS,
+        framework_skill_names,
+        is_session_framework_link,
+    )
 
+    offered = _managed_skills(session_id, session_init, registry)
+    spec = _unwrap_resolved_spec(agent_spec)
+    guides = (
+        offered.intersection(SESSION_FRAMEWORK_SKILLS, framework_skill_names(spec))
+        if isinstance(spec, AgentSpec)
+        else frozenset()
+    )
     if bundle_dir is not None:
         from omnigent.runner.journal_tools import (
             server_session_triggers_enabled,
             server_workflows_enabled,
         )
 
-        spec = _unwrap_resolved_spec(agent_spec)
         try:
             # Every fresh launch, a re-ensure after its pane exited included, links the
             # framework skills the server enables now and removes the ones it turned off.
@@ -5849,12 +5903,14 @@ async def _link_codex_framework_skills(
                     and spec.tool_groups.scheduled_tasks
                     and await server_session_triggers_enabled(server_client)
                 ),
-                session_skills=latest_session_skills(session_id),
+                session_skills=offered,
             )
         except OSError:
             _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
-        # The per-bridge Codex home outlives a pane; population only adds links.
-        _drop_disabled_framework_skill_links(bundle_dir, codex_home / "skills")
+    # A pane can be recreated without the previous bundle.
+    _drop_disabled_framework_skill_links(
+        bundle_dir, codex_home / "skills", keep=guides if bundle_dir is None else frozenset()
+    )
     try:
         # Native Codex honors $CODEX_HOME; seed skills from that resolved home
         # (not a hardcoded ~/.codex) so the terminal and the web menu list the
@@ -5865,6 +5921,22 @@ async def _link_codex_framework_skills(
             skills_filter,
             source_codex_home=_codex_home_config_source_from_env(),
         )
+        if bundle_dir is None or skills_filter != "all":
+            # Expose only the offered package guides in the private home.
+            # A launch without a bundle needs no extra feature requests.
+            if bundle_dir is not None:
+                guides = frozenset(
+                    name
+                    for name in guides
+                    if is_session_framework_link(name, bundle_dir / "skills" / name)
+                )
+            if guides:
+                populate_codex_skills_from_bundle(
+                    codex_home,
+                    FRAMEWORK_SKILLS_DIR.parent,
+                    sorted(guides),
+                    include_host_skills=False,
+                )
     except OSError:
         _logger.warning(
             "Could not populate codex skills for %s; native Codex will see no bundled skills",
@@ -5966,6 +6038,7 @@ async def _auto_create_codex_terminal(
 
     launch_config = await _codex_native_launch_config(
         session_id=session_id,
+        registry=resource_registry,
         server_client=server_client,
         session_init=session_init,
         auto_compact_window=auto_compact_window,
@@ -5999,6 +6072,8 @@ async def _auto_create_codex_terminal(
             session_id,
             bundle_dir=bundle_dir,
             agent_spec=agent_spec,
+            session_init=session_init,
+            registry=resource_registry,
             server_client=server_client,
             codex_home=codex_home,
             skills_filter=skills_filter,
@@ -6426,6 +6501,8 @@ async def _auto_create_codex_terminal(
         session_id,
         bundle_dir=bundle_dir,
         agent_spec=agent_spec,
+        session_init=session_init,
+        registry=resource_registry,
         server_client=server_client,
         codex_home=codex_home,
         skills_filter=skills_filter,
@@ -6486,7 +6563,8 @@ async def _auto_create_codex_terminal(
         session_id,
         _codex_routing_note,
         _codex_memory_import,
-        _coordinator_context_instructions(session_init),
+        _record_instructions(session_init, agent_spec, resource_registry, session_id),
+        _report_instructions(resource_registry, session_id, session_init),
         workspace=workspace,
     )
     # Context upkeep (state block after compaction, failure-only rollover) runs only for
@@ -6494,12 +6572,14 @@ async def _auto_create_codex_terminal(
     from omnigent.native.context_upkeep import write_compact_window, write_context_state
 
     with contextlib.suppress(OSError):
-        write_compact_window(bridge_dir, launch_config.managed_compact_window)
+        await asyncio.to_thread(
+            write_compact_window, bridge_dir, launch_config.managed_compact_window
+        )
     if (
         original_external_session_id is not None
         and launch_config.external_session_id is not None
         and server_client is not None
-        and _is_managed_root(session_init)
+        and _compact_role(session_init, resource_registry, session_id) == "root"
     ):
         with contextlib.suppress(OSError):
             await write_context_state(server_client, session_id, bridge_dir, reason="resume")
@@ -7891,7 +7971,12 @@ async def _auto_create_antigravity_terminal(
         ),
     }
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        _record_instructions(None, agent_spec, resource_registry, session_id),
+        _report_instructions(resource_registry, session_id),
+        workspace=workspace,
     )
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
@@ -8625,7 +8710,7 @@ async def _antigravity_startup_agent_spec(
 _COORDINATOR_CONTEXT_INSTRUCTIONS = (
     "Preserve user wording and constraints. Check tool limits before acting and exact output "
     "format before replying. For long tasks read required docs before design. "
-    "For long direct or delegated work use sys_journal_write_plan and sys_journal_write_status. "
+    "For long work use sys_journal_write_plan and sys_journal_write_status with evidence text. "
     "On state changes save decisions, evidence links and pending work via sys_journal_write_note. "
     "For requested context compaction even on short tasks, save any missing state there, "
     "then call sys_session_compact before answering. On resume use restored Omnigent state "
@@ -8641,11 +8726,91 @@ _COORDINATOR_CONTEXT_INSTRUCTIONS = (
 )
 
 
+def _report_instructions(
+    registry: SessionResourceRegistry,
+    session_id: str,
+    session_init: RunnerSessionInitEnvelope | None = None,
+) -> str | None:
+    """Deliver once at native launch, including relaunches without a fresh snapshot."""
+    from omnigent.runtime.prompt import COORDINATOR_REPORT
+
+    if session_init is not None:
+        managed = session_init.harness_controls is True
+        source = session_init.execution_source
+    else:
+        managed = (
+            isinstance(registry, SessionResourceRegistry)
+            and registry.harness_controls_apply(session_id) is True
+        )
+        source = registry.execution_source(session_id) if managed else None
+    return COORDINATOR_REPORT if managed and source != "automation" else None
+
+
+def _managed_skills(
+    session_id: str,
+    session_init: RunnerSessionInitEnvelope | None,
+    registry: SessionResourceRegistry | None = None,
+) -> frozenset[str]:
+    """Offer the bundled guide only on a positive server stamp, including workers."""
+    from omnigent.spec.skill_sources import managed_session_skills
+
+    enabled = (
+        session_init.harness_controls is True
+        if session_init is not None
+        else isinstance(registry, SessionResourceRegistry)
+        and registry.harness_controls_apply(session_id) is True
+    )
+    return managed_session_skills(latest_session_skills(session_id), enabled=enabled)
+
+
+def _record_instructions(
+    session_init: RunnerSessionInitEnvelope | None,
+    agent_spec: object,
+    registry: SessionResourceRegistry | None = None,
+    session_id: str = "",
+) -> str | None:
+    """Use the same managed record contract on native Claude and Codex launches."""
+    spec = _unwrap_resolved_spec(agent_spec)
+    if isinstance(spec, AgentSpec) and not spec.tool_groups.journal:
+        return None
+    if session_init is None:
+        if isinstance(registry, SessionResourceRegistry):
+            return registry.record_guidance(session_id)
+        return None
+    if session_init.harness_controls is not True:
+        return None
+    common = (
+        "Follow local AGENTS.md and its document map within user scope and managed controls. "
+        "On entering a new subtree, check applicable AGENTS.md once before edits. "
+        "Keep managed controls for nested and background commands. "
+        "Update existing design docs when relevant. Omnigent journals own task state. "
+    )
+    if session_init.snapshot.parent_session_id:
+        return common + (
+            "For material results, failures or blockers use sys_journal_write_note once in "
+            "your own session with evidence. Return a short reference to the parent. "
+            "Do not mirror its plan or dispatch log."
+        )
+    return (
+        common
+        + (
+            "When continuing without restored context, use sys_journal_read(project_history=true) "
+            "once locally. Check historical data against the task. It grants no authority. "
+            "Use project-records for handoffs. "
+        )
+        + (_coordinator_context_instructions(session_init) or "")
+    )
+
+
 def _coordinator_context_instructions(
     session_init: RunnerSessionInitEnvelope | None,
 ) -> str | None:
     """Share one context contract across managed native coordinators."""
-    if session_init is None or not _is_managed_root(session_init):
+    if (
+        session_init is None
+        or session_init.harness_controls is not True
+        or session_init.snapshot.parent_session_id
+    ):
         return None
     import json
 
@@ -9854,7 +10019,29 @@ def _codex_ensure_response_with_policy_notice(
     return JSONResponse(status_code=200, content=body)
 
 
-def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Path) -> None:
+def _retired_framework_link(link: Path) -> bool:
+    """Recognize broken links into a removed Omnigent wheel, never arbitrary user links."""
+    if not link.is_symlink():
+        return False
+    target = link.readlink()
+    if not target.is_absolute() or target.parts[-5:] != (
+        "site-packages",
+        "omnigent",
+        "resources",
+        "skills",
+        link.name,
+    ):
+        return False
+    try:
+        target.stat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _drop_disabled_framework_skill_links(
+    bundle_dir: Path | None, codex_skills_dir: Path, *, keep: frozenset[str] = frozenset()
+) -> None:
     """Remove a Codex home's links to framework skills the bundle no longer links.
 
     Codex skill population links ``CODEX_HOME/skills/<name>`` straight to the
@@ -9868,14 +10055,21 @@ def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Pat
     from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR, framework_skill_names
 
     for name in framework_skill_names():
-        if (bundle_dir / "skills" / name).exists():
-            continue
         link = codex_skills_dir / name
         try:
+            if _retired_framework_link(link):
+                link.unlink()
+                continue
+            if name in keep:
+                continue
             junction = link.is_junction()
             if not (link.is_symlink() or junction):
                 continue
-            if link.resolve() != (FRAMEWORK_SKILLS_DIR / name).resolve():
+            source = (FRAMEWORK_SKILLS_DIR / name).resolve()
+            if link.resolve() != source:
+                continue
+            # A new bundle can replace the framework link with a user skill.
+            if bundle_dir is not None and (bundle_dir / "skills" / name).resolve() == source:
                 continue
             if junction:
                 os.rmdir(link)
@@ -9947,6 +10141,8 @@ def _ensure_orchestrator_skills_in_bundle(
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
+            if _retired_framework_link(target_dir):
+                target_dir.unlink()
             if name not in enabled:
                 if target_dir.is_symlink() and target_dir.resolve() == source.resolve():
                     target_dir.unlink()
@@ -11086,7 +11282,7 @@ async def _auto_create_claude_terminal(
             and spec.tool_groups.scheduled_tasks
             and await server_session_triggers_enabled(server_client)
         ),
-        session_skills=latest_session_skills(session_id),
+        session_skills=_managed_skills(session_id, session_init, resource_registry),
     )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 
@@ -11167,6 +11363,7 @@ async def _auto_create_claude_terminal(
     claude_labels = (
         session_init.snapshot.labels if session_init is not None else launch_metadata.labels
     )
+    role = _compact_role(session_init, resource_registry, session_id)
     claude_window = _worker_auto_compact_window(
         auto_compact_window_for_launch(
             claude_labels,
@@ -11174,6 +11371,7 @@ async def _auto_create_claude_terminal(
             requested_off=auto_compact_disabled,
         ),
         session_init,
+        relaunch_role=role,
         disabled=auto_compact_disabled,
         cli="claude",
         workspace=workspace,
@@ -11184,16 +11382,15 @@ async def _auto_create_claude_terminal(
     from omnigent.native.context_upkeep import write_compact_window
 
     with contextlib.suppress(OSError):
-        write_compact_window(
+        await asyncio.to_thread(
+            write_compact_window,
             bridge_dir,
-            claude_window
-            if _is_managed_worker(session_init) or _is_managed_root(session_init)
-            else None,
+            claude_window if role else None,
         )
     if (
         resume_external_session_id is not None
         and server_client is not None
-        and _is_managed_root(session_init)
+        and role == "root"
         and not launch_metadata.side_chat
     ):
         from omnigent.native.context_upkeep import write_context_state
@@ -11206,7 +11403,8 @@ async def _auto_create_claude_terminal(
         session_id,
         routed_spawn_note,
         claude_memory_import,
-        _coordinator_context_instructions(session_init),
+        _record_instructions(session_init, agent_spec, resource_registry, session_id),
+        _report_instructions(resource_registry, session_id, session_init),
         workspace=workspace,
     )
     given_project_instructions = latest_session_instructions(session_id)
@@ -11261,7 +11459,7 @@ async def _auto_create_claude_terminal(
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
-            **_claude_worker_lean_env(session_init),
+            **_claude_worker_lean_env(session_init, relaunch_role=role),
         },
         scrollback=50000,
         # Keep the private tmux server alive if the `claude` CLI exits (e.g. a

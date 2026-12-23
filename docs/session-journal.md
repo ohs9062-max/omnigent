@@ -62,7 +62,7 @@ The newest status for a step is its current one:
 
 A verification step's status can carry a `verdict`: `passed` or `waived` with
 `done`, `failed` or `unverified` with `failed`. `passed` names its `verifier`, the
-sub-agent that did the check, by session ID or exact title. With harness controls
+sub-agent that did the check, by session ID or unique exact title. With harness controls
 on, a session that delegated work can't end its turn cleanly until one
 verification step is `waived` or has a `passed` verdict that the journal backs up:
 
@@ -70,7 +70,10 @@ verification step is `waived` or has a `passed` verdict that the journal backs u
 - it was started after some work was done, so the only worker can't check itself;
 - no other sub-agent has returned work since.
 
-The gate blocks the same reason at most twice, then lets the stop through. The
+An explicit pass requires a matching dispatch even on direct work. Only an
+explicit verdict can cover the latest delegation or result. A waiver remains
+visible even when another step passed. The gate blocks once per unchanged
+reason and records an unresolved outcome on the second evaluation. The
 `omnigent.completion` label keeps how it ended: `verified: <session ID>`,
 `waived: <why>` or `unresolved: <reason>`.
 
@@ -442,7 +445,12 @@ A plan may include `goal_item_id`, the ID of a user message in this session.
 Set it when the user replaces the goal. Replanning without the field keeps
 the current reference within the run. Changing an established reference
 starts a fresh run, so older steps and notes cannot satisfy the new goal.
-On reads with `include_step_status=true`, a plan can also return
+On reads with `include_step_status=true`, optional `step_verdict` maps steps
+to the verdict in their latest status for this run. A later ordinary status
+clears the earlier verdict from this view. The recorded verdict can go stale.
+The stop gate checks the current evidence independently. Older servers can omit it.
+
+A plan can also return
 `run_start_position`, the journal boundary that starts the run, when present. Clients reading
 older servers should tolerate its absence. The optional response field
 `step_blockers` maps failed steps and steps needing input to their latest
@@ -676,3 +684,22 @@ compare it at Stop. Missing or changed evidence requires a fresh dispatch and
 verdict. Remote targets cannot supply this evidence. Without declared files
 the existing journal checks still apply. A file fingerprint establishes
 version continuity only. See [verification limits](../design/designs/independent-verification.md).
+
+### Local project handoff
+
+When continuing work in a new managed local root without restored context, call
+`sys_journal_read(project_history=true)` once with no other arguments. The runner
+renders up to three recent root journals (including the current one if eligible)
+as Markdown. Each has up to six entries from the latest run. The newest plan,
+step update, note and worker result take priority. The remaining slots show
+recent activity, skipping older plans and repeated updates for the same step.
+The excerpt may omit pending steps. Worker summaries omit internal response
+IDs and version hashes. Read the full journal for the original records.
+Treat the excerpts as historical data. Use the session ID and position to inspect
+specific evidence before acting. No project files are written by this read.
+
+`GET /v1/sessions/{session_id}/journal/project` uses the calling agent's own
+session binding. Local single-user roots must match by tenant, host, exact
+workspace path, project ID and project label. Workers, shared servers and
+identity-bound projects cannot use this discovery route. Separate checkouts
+require an explicit handoff. Older servers may lack the route.

@@ -1028,3 +1028,184 @@ def test_workspace_codex_worker_model_uses_only_offered_models(tmp_path) -> None
     for invalid in ("[", "tool = 1", 'tool.omnigent.codex_worker_tier = ["terra"]'):
         config.write_text(invalid)
         assert _workspace_codex_worker_model(tmp_path, catalog) is None
+
+
+def test_project_record_guidance_and_skill_follow_the_same_stamp(tmp_path) -> None:
+    from omnigent.runner.native.orchestration import (
+        _ensure_orchestrator_skills_in_bundle,
+        _managed_skills,
+        _record_instructions,
+    )
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    spec = AgentSpec(spec_version=1)
+    for parent in (None, "root"):
+        for stamp in (True, False, None):
+            envelope = _worker_envelope(stamp, parent)
+            names = _managed_skills("test-records", envelope)
+            _ensure_orchestrator_skills_in_bundle(tmp_path, spec, session_skills=names)
+            assert (tmp_path / "skills/project-records/SKILL.md").is_file() == bool(stamp)
+            guidance = _record_instructions(envelope, spec)
+            if stamp:
+                assert guidance and "sys_journal_write_note" in guidance
+                assert ("project_history" in guidance) == (parent is None)
+                assert ("own session" in guidance) == (parent is not None)
+            else:
+                assert guidance is None
+    disabled = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False))
+    assert _record_instructions(_worker_envelope(True, None), disabled) is None
+
+
+@pytest.mark.parametrize("parent", [None, "root"])
+async def test_record_contract_survives_init_expiry_without_crossing_sessions(
+    parent, tmp_path
+) -> None:
+    from omnigent.runner.native.orchestration import (
+        _ensure_orchestrator_skills_in_bundle,
+        _managed_skills,
+        _record_instructions,
+    )
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    registry = SessionResourceRegistry()
+    spec = AgentSpec(spec_version=1)
+    env = _worker_envelope(True, parent)
+    env.snapshot.labels["omnigent.required_docs"] = "design/overview.md"
+    guidance = _record_instructions(env, None)
+    assert guidance and ("design/overview.md" in guidance) == (parent is None)
+    registry.set_harness_controls("a", True, record_guidance=guidance)
+    assert _record_instructions(None, spec, registry, "a") == guidance
+    assert _record_instructions(None, spec, registry, "b") is None
+    disabled = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False))
+    assert _record_instructions(None, disabled, registry, "a") is None
+    bundle = tmp_path / "project" / "src"
+    for snapshot, enabled in [(None, True), (_worker_envelope(False, parent), False)]:
+        names = _managed_skills("a", snapshot, registry)
+        _ensure_orchestrator_skills_in_bundle(bundle, spec, session_skills=names)
+        assert (bundle / "skills/project-records/SKILL.md").is_file() == enabled
+        assert bool(_record_instructions(snapshot, spec, registry, "a")) == enabled
+    await registry.cleanup_session("a")
+    assert _record_instructions(None, spec, registry, "a") is None
+    assert "project-records" not in _managed_skills("a", None, registry)
+
+
+@pytest.mark.parametrize("bundle_state", ["absent", "old-link", "normal"])
+@pytest.mark.parametrize("skill_filter", ["all", "none", ["mine"]])
+async def test_record_skill_reconciles_private_codex_home(
+    tmp_path, monkeypatch, bundle_state, skill_filter
+) -> None:
+    from omnigent.runner.native.orchestration import _link_codex_framework_skills
+    from omnigent.spec.types import AgentSpec
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    name = "project-records"
+    home = tmp_path / "bridge" / "codex-home"
+    bundle = None if bundle_state == "absent" else tmp_path / "bundle"
+    if bundle_state == "old-link":
+        assert bundle is not None
+        old = tmp_path / "old" / "site-packages" / "omnigent" / "resources" / "skills" / name
+        for directory in (bundle, home):
+            (directory / "skills").mkdir(parents=True)
+            (directory / "skills" / name).symlink_to(old)
+    for stamp in (True, False, True):
+        await _link_codex_framework_skills(
+            "record-retry",
+            bundle_dir=bundle,
+            agent_spec=AgentSpec(spec_version=1),
+            server_client=None,
+            codex_home=home,
+            skills_filter=skill_filter,
+            session_init=_worker_envelope(stamp, "parent"),
+        )
+        assert (home / "skills" / name / "SKILL.md").is_file() is stamp
+        if skill_filter != "all":
+            assert not (home / "skills" / "build-omnigent").exists()
+
+
+def test_record_skill_keeps_users_dangling_link(tmp_path) -> None:
+    from omnigent.runner.native.orchestration import _ensure_orchestrator_skills_in_bundle
+    from omnigent.spec.types import AgentSpec
+
+    link = tmp_path / "skills" / "project-records"
+    link.parent.mkdir()
+    target = tmp_path / "user" / "project-records"
+    link.symlink_to(target)
+    _ensure_orchestrator_skills_in_bundle(
+        tmp_path, AgentSpec(spec_version=1), session_skills=frozenset({link.name})
+    )
+    assert link.readlink() == target
+
+
+@pytest.mark.parametrize("skill_filter", ["all", "none"])
+async def test_new_user_bundle_replaces_old_managed_link(tmp_path, monkeypatch, skill_filter):
+    from omnigent.runner.native.orchestration import _link_codex_framework_skills
+    from omnigent.spec.types import AgentSpec
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    home = tmp_path / "bridge" / "codex-home"
+    guide = home / "skills" / "project-records" / "SKILL.md"
+    bundle = tmp_path / "bundle"
+    own = bundle / "skills" / "project-records" / "SKILL.md"
+    own.parent.mkdir(parents=True)
+    own.write_text("User instructions")
+    for stamp in (True, False):
+        await _link_codex_framework_skills(
+            "record-replaced",
+            bundle_dir=None if stamp else bundle,
+            agent_spec=AgentSpec(spec_version=1),
+            server_client=None,
+            codex_home=home,
+            skills_filter=skill_filter,
+            session_init=_worker_envelope(stamp, "parent"),
+        )
+        if stamp:
+            assert guide.is_file()
+    assert own.read_text() == "User instructions"
+    if skill_filter == "all":
+        assert guide.samefile(own)
+    else:
+        assert not guide.exists()
+
+
+@pytest.mark.parametrize("worker", [False, True])
+async def test_managed_relaunch_restores_compaction_without_old_envelope(
+    monkeypatch, tmp_path, worker
+):
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    registry = SessionResourceRegistry()
+    sid = "conv_relaunched"
+    registry.set_harness_controls(sid, True, worker=worker)
+    parent = "parent" if worker else None
+    original = _worker_envelope(True, parent)
+    snapshot = {"workspace": str(tmp_path), "parent_session_id": parent}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot))
+
+    async def launch(**kwargs: Any):
+        async with httpx.AsyncClient(base_url="http://server", transport=transport) as client:
+            return await _orchestration._codex_native_launch_config(
+                session_id=sid, registry=registry, server_client=client, **kwargs
+            )
+
+    for name in _orchestration._CLAUDE_WORKER_LEAN_ENV:
+        monkeypatch.delenv(name, raising=False)
+    role = _orchestration._compact_role(None, registry, sid)
+    lean = _orchestration._claude_worker_lean_env(None, relaunch_role=role)
+    assert lean == (_orchestration._CLAUDE_WORKER_LEAN_ENV if worker else {})
+    first = await launch(session_init=original)
+    assert first.managed_compact_window
+    assert (await launch()).managed_compact_window == first.managed_compact_window
+    assert (await launch(auto_compact_disabled=True)).managed_compact_window is None
+    assert (
+        await launch(session_init=_worker_envelope(False, parent))
+    ).managed_compact_window is None
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-worker_token_controls")
+    assert (await launch()).managed_compact_window is None
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    await registry.cleanup_session(sid)
+    assert (await launch()).managed_compact_window is None

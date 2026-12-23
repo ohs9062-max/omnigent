@@ -43,11 +43,11 @@ _PRE_TOOL_USE = json.dumps(
 )
 
 
-def _run_policy_hook(command: str, *, path: str) -> str:
+def _run_policy_hook(command: str, *, path: str, payload: str = _PRE_TOOL_USE) -> str:
     """Run the installed hook command through /bin/sh and return its stdout."""
     result = subprocess.run(
         ["/bin/sh", "-c", command],
-        input=_PRE_TOOL_USE,
+        input=payload,
         capture_output=True,
         text=True,
         timeout=120,
@@ -89,8 +89,25 @@ def test_policy_added_mid_session_respects_native_allow_window(
         # No policies yet: the server allows the call and opens a ~60 s window.
         assert _run_policy_hook(command, path=path) == ""
         expiry = int((bridge_dir / "policy_allow_until").read_text().split()[0])
+        window_after_result = None
         if managed:
             assert expiry == 0
+            # A result can be policy-free while the next tool call needs review.
+            hooks = settings["hooks"]
+            assert isinstance(hooks, dict)
+            post = hooks["PostToolUse"][-1]["hooks"][0]["command"]
+            assert post == command
+            payload = json.dumps(
+                {
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "true"},
+                    "tool_response": {"stdout": "ok"},
+                },
+                separators=(",", ":"),
+            )
+            assert _run_policy_hook(post, path=path, payload=payload) == ""
+            window_after_result = int((bridge_dir / "policy_allow_until").read_text().split()[0])
         else:
             assert 50 < expiry - time.time() <= 60
 
@@ -107,7 +124,10 @@ def test_policy_added_mid_session_respects_native_allow_window(
         added.raise_for_status()
 
         if managed:
-            denied_now = json.loads(_run_policy_hook(command, path=path))
+            output = _run_policy_hook(command, path=path)
+            assert output, f"next hook skipped after PostToolUse, expiry={window_after_result}"
+            assert window_after_result == 0
+            denied_now = json.loads(output)
             assert denied_now["hookSpecificOutput"]["permissionDecision"] == "deny"
             assert (
                 "Exceeded 0 tool calls"
@@ -136,3 +156,106 @@ def test_policy_added_mid_session_respects_native_allow_window(
         # The deny closed the window, so the next hook asks the server at once.
         denied_again = json.loads(_run_policy_hook(command, path=path))
         assert denied_again["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+def test_nested_document_evidence_reaches_the_next_native_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """Invoke the registered commands, including the session-wide shell cache guard."""
+    from omnigent.harnesses.codex_native import bridge as codex
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hooks_settings
+
+    root = tmp_path / "project"
+    nested = root / "experiments" / "run"
+    nested.mkdir(parents=True)
+    guide = root / "guide.md"
+    guide.write_text("project guide")
+    (nested / guide.name).write_text("wrong guide")
+    spec = {
+        **_AGENT,
+        "executor": {"type": "omnigent", "config": {"harness": harness}},
+        "guardrails": {"labels": {"omnigent.required_docs": {"initial": guide.name}}},
+    }
+    with (
+        isolated_local_server(
+            tmp_path / "server", env={"OMNIGENT_FEATURES": "harness_controls"}
+        ) as url,
+        httpx.Client(base_url=url, trust_env=False, timeout=30) as client,
+    ):
+        created = post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            bundle_files({"config.yaml": yaml.safe_dump(spec).encode()}),
+            metadata={"workspace": str(root)},
+        )
+        assert created.is_success, created.text
+        session_id = created.json()["session_id"]
+        if harness == "claude-native":
+            monkeypatch.setattr(
+                "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path
+            )
+            monkeypatch.setattr(
+                "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root"
+            )
+            bridge = prepare_bridge_dir(session_id, bridge_id="bridge_docs", workspace=root)
+            write_active_session_id(bridge, session_id)
+            settings = build_hook_settings(bridge, ap_server_url=url)
+            plan = "EnterPlanMode"
+        else:
+            monkeypatch.setattr(codex, "_BRIDGE_ROOT", tmp_path / "codex-native")
+            bridge = codex.prepare_bridge_dir("bridge_docs")
+            codex.write_bridge_state(
+                bridge,
+                codex.CodexNativeBridgeState(
+                    session_id=session_id,
+                    socket_path=str(bridge / "app-server.sock"),
+                    thread_id="thread_docs",
+                    codex_home=str(bridge / "codex-home"),
+                ),
+            )
+            codex.write_policy_hook_config(bridge, ap_server_url=url, ap_auth_headers={})
+            settings = _codex_policy_hooks_settings(bridge, None)
+            plan = "update_plan"
+
+        def invoke(event: str, name: str, **fields: object) -> str:
+            hooks = settings["hooks"]
+            assert isinstance(hooks, dict)
+            (command,) = (
+                hook["command"]
+                for group in hooks[event]
+                for hook in group["hooks"]
+                if "policy_allow_until" in hook["command"]
+            )
+            payload = {"hook_event_name": event, "tool_name": name, "cwd": str(nested), **fields}
+            return _run_policy_hook(command, path=os.environ["PATH"], payload=json.dumps(payload))
+
+        def read(path: str) -> None:
+            body = (nested / path).read_text()
+            if harness == "claude-native":
+                output = invoke(
+                    "PostToolUse",
+                    "Read",
+                    tool_input={"file_path": path},
+                    tool_response={"file": {"content": body}},
+                )
+            else:
+                output = invoke(
+                    "PostToolUse",
+                    "exec_command",
+                    tool_input={"cmd": f"cat {path}"},
+                    tool_response={"output": body},
+                )
+            assert output == ""
+
+        def denied() -> None:
+            decision = json.loads(invoke("PreToolUse", plan))["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert guide.name in decision["permissionDecisionReason"]
+
+        read(guide.name)
+        denied()
+        read("../../guide.md")
+        assert invoke("PreToolUse", plan) == ""
+        guide.write_text("new project guide")
+        denied()

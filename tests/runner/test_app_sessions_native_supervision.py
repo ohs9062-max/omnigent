@@ -2334,7 +2334,8 @@ async def test_parent_idle_with_stuck_wake_flag_and_drained_inbox_clears_flag() 
 
 
 @pytest.mark.asyncio
-async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
+@pytest.mark.parametrize("coalesced", [False, True])
+async def test_repeat_identical_recovery_wake_is_suppressed(coalesced: bool) -> None:
     """
     A recovery wake identical to the previous one is skipped, not re-posted.
 
@@ -2369,6 +2370,8 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
     child_a = "5f2a1c8b90d34e6fa7c1b2d3e4f50617"
     child_b = "6a3b2d9c81e45f70b8d2c3e4f5061728"
     child_c = "7b4c3e0d92f560810c9e4d5a6b172839"
+    child_d = "8b4c3e0d92f560810c9e4d5a6b172840"
+    children = (child_a, child_b, child_c) + ((child_d,) if coalesced else ())
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _WakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
@@ -2386,7 +2389,7 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
     )
 
     subagent_work._session_inboxes_ref[parent_id] = session_inbox
-    for child in (child_a, child_b, child_c):
+    for child in children:
         subagent_work.register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=child,
@@ -2480,6 +2483,13 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
                 f"{len(server_client.wake_posts)}."
             )
 
+            if coalesced:
+                # D finishes while C's wake is pending. Drain B so the count
+                # remains two. D has never had a wake of its own.
+                await _complete_child(child_d, "D_DONE")
+                session_inbox.get_nowait()
+                assert session_inbox.qsize() == 2
+
             # 5. End T2 → the recovery wake would repeat "gp/fanout … 2 results"
             #    verbatim (identical to step 3), so it must be SUPPRESSED. Give a
             #    wrongly-scheduled 5th wake room to land before asserting.
@@ -2492,10 +2502,13 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
                 )
                 if event.get("type") == "session.status"
             ]
+            if coalesced:
+                assert len(server_client.wake_posts) == 5
+                return
             assert parent_statuses[-1] == "idle", "A suppressed duplicate wake must settle."
     finally:
         gate.set()
-        for child in (child_a, child_b, child_c):
+        for child in children:
             subagent_work.unregister_subagent_work(child)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 

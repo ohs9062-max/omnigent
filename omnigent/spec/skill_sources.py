@@ -294,6 +294,7 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
 # with no group is for the sessions the server offers it to (``SESSION_FRAMEWORK_SKILLS``).
 FRAMEWORK_SKILLS_DIR = Path(__file__).resolve().parent.parent / "resources" / "skills"
 _FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
+    "project-records": "journal",
     "workflow": "journal",
     "save-workflow": "journal",
     "import-memory": "memory",
@@ -306,7 +307,21 @@ _FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
 SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
 # Offered only to a session whose session-init names them, e.g. a Factory project's Lead.
-SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project"})
+SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project", "project-records"})
+
+
+def is_session_framework_link(name: str, directory: Path | None) -> bool:
+    """A prior native launch may have left this session-only guide on disk."""
+    return (
+        name in SESSION_FRAMEWORK_SKILLS
+        and directory is not None
+        and directory.resolve() == (FRAMEWORK_SKILLS_DIR / name).resolve()
+    )
+
+
+def managed_session_skills(names: frozenset[str], *, enabled: bool) -> frozenset[str]:
+    """Scope the bundled record guide to a positively identified managed session."""
+    return names | {"project-records"} if enabled else names - {"project-records"}
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -396,11 +411,8 @@ def resolve_session_skills(
                 continue
             if resolved_dir in seen_dirs:
                 continue
-            # A native bundle's link to a session skill the server no longer offers.
-            if (
-                skill.name in SESSION_FRAMEWORK_SKILLS - session_skills
-                and resolved_dir == (FRAMEWORK_SKILLS_DIR / skill.name).resolve()
-            ):
+            # Re-add framework-owned links only through the current offer and tool groups.
+            if is_session_framework_link(skill.name, resolved_dir):
                 continue
         seen.add(skill.name)
         if resolved_dir is not None:

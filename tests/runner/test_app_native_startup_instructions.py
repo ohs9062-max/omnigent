@@ -12,7 +12,12 @@ from omnigent.runner.app import (
     _native_startup_instructions_from_spec,
 )
 from omnigent.runner.native.orchestration import _opencode_session_instructions_from_spec
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runtime.prompt import (
+    COORDINATOR_REPORT,
+    WORKSPACE_IMAGE_INSTRUCTION,
+    add_coordinator_report,
+)
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 
@@ -212,7 +217,7 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
 
     captured: list[str] = []
 
-    class Registry:
+    class Registry(SessionResourceRegistry):
         async def launch_required_terminal(self, **_kwargs: object) -> None:
             rule = (
                 bridge.agy_gemini_dir(bridge.bridge_dir_for_bridge_id("startup-bridge"))
@@ -318,3 +323,180 @@ async def test_startup_instructions_without_memory_are_unchanged(
     assert await _native_startup_instructions(
         spec, None, "sess"
     ) == _native_startup_instructions_from_spec(spec)
+
+
+def test_report_instructions_survive_relaunch_and_respect_automation_and_opt_out() -> None:
+    from omnigent.runner.native.orchestration import _report_instructions
+
+    registry = SessionResourceRegistry()
+    assert _report_instructions(registry, "a") is None
+    registry.set_harness_controls("a", True)
+    registry.set_execution_source("a", "interactive")
+    assert _report_instructions(registry, "a") == COORDINATOR_REPORT
+    assert _report_instructions(registry, "b") is None
+    registry.set_execution_source("a", "automation")
+    assert _report_instructions(registry, "a") is None
+    registry.set_execution_source("a", "interactive")
+    registry.set_harness_controls("a", None)
+    assert _report_instructions(registry, "a") is None
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude-sdk", "acp"])
+def test_report_composed_once_for_turn_snapshot_and_prefix(harness: str) -> None:
+    event = {"instructions": "Author", "content": "Task"}
+    for _ in range(2):
+        add_coordinator_report(event, harness)
+    assert event == {"instructions": "Author\n\n" + COORDINATOR_REPORT, "content": "Task"}
+    for fragment in (
+        "each task",
+        "verification",
+        "absolute path",
+        "exactly three",
+        "internal handoffs",
+    ):
+        assert fragment in COORDINATOR_REPORT
+
+
+@pytest.mark.parametrize(
+    "harness",
+    [
+        "claude-native",
+        "codex-native",
+        "opencode-native",
+        "pi-native",
+        "antigravity-native",
+        "devin-native",
+    ],
+)
+def test_report_not_repeated_after_native_startup(harness: str) -> None:
+    event = {"content": "Task"}
+    add_coordinator_report(event, harness)
+    assert event == {"content": "Task"}
+
+
+def test_report_message_fallback_preserves_stored_input_and_commands() -> None:
+    from omnigent.runner.app import _wrap_as_message_event
+
+    body = {"input": [{"type": "input_image"}, {"type": "input_text", "text": "Task"}]}
+    event = _wrap_as_message_event(dict(body))
+    for _ in range(2):
+        add_coordinator_report(event, "cursor-native")
+    assert body["input"][1]["text"] == "Task"
+    assert isinstance(event["content"], list)
+    assert event["content"][0] == body["input"][0]
+    assert event["content"][1]["text"] == "[Omnigent] " + COORDINATOR_REPORT + "\n\nTask"
+    for content in (
+        "/compact",
+        [{"type": "input_text", "text": "/help"}],
+        [{"type": "tool_result"}],
+    ):
+        other = {"content": content}
+        add_coordinator_report(other, "kimi")
+        assert other["content"] == content
+
+
+def test_report_fallback_handles_only_latest_message_in_history() -> None:
+    history = [{"role": "user", "content": "Old"}, {"role": "user", "content": "New"}]
+    event = {"content": history}
+    add_coordinator_report(event, "kimi")
+    assert event["content"][0] == history[0]
+    assert event["content"][1]["content"].endswith(COORDINATOR_REPORT + "\n\nNew")
+    assert history[1]["content"] == "New"
+
+
+@pytest.mark.parametrize("kind", ["input_image", "input_file", "input_audio"])
+def test_report_fallback_for_attachment_only_turn(kind: str) -> None:
+    blocks = [{"type": kind}]
+    event = {"content": blocks}
+    for _ in range(2):
+        add_coordinator_report(event, "cursor-native")
+    assert blocks == [{"type": kind}]
+    assert event["content"] == [
+        *blocks,
+        {"type": "input_text", "text": "[Omnigent] " + COORDINATOR_REPORT + "\n\n"},
+    ]
+
+
+@pytest.mark.parametrize("source", ["interactive", "automation"])
+async def test_report_in_runner_delivery(source: str) -> None:
+    import asyncio
+    from uuid import uuid4
+
+    from omnigent.runner import create_runner_app
+    from tests.runner.conftest import (
+        _FakeProcessManager,
+        _ordered_user_texts,
+        _runner_client,
+        _ScriptedHarnessClient,
+        _sse,
+    )
+    from tests.runner.helpers import NullServerClient
+
+    registry = SessionResourceRegistry()
+    sid = uuid4().hex
+    registry.set_harness_controls(sid, True)
+    registry.set_execution_source(sid, source)
+    harness = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "cursor-native"}),
+        )
+
+    app = create_runner_app(
+        spec_resolver=resolve,
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        resource_registry=registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": "test-agent",
+                "content": [{"type": "input_text", "text": "Task"}],
+            },
+        )
+        assert response.status_code == 202
+        async with asyncio.timeout(5):
+            while not harness.posted_bodies or app.state.active_turns:
+                await asyncio.sleep(0.01)
+    (sent,) = _ordered_user_texts(harness.posted_bodies[0])
+    assert sent.endswith("Task")
+    assert sent.count(COORDINATOR_REPORT) == int(source == "interactive")
+    assert sent.count("sys_journal_write_plan") == int(source == "interactive")
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "cursor-native", "pi-native"])
+@pytest.mark.parametrize("worker", [None, True, False])
+def test_short_record_contract_respects_role_and_delivery(harness, worker) -> None:
+    event = {"instructions": "Agent", "content": "Task"}
+    for _ in range(2):
+        add_coordinator_report(event, harness, journal_worker=worker)
+    sent = event["instructions"] + event["content"]
+    per_turn = harness != "pi-native"
+    assert sent.count("sys_journal_write_note") == int(per_turn and worker is True)
+    assert sent.count("sys_journal_write_plan") == int(per_turn and worker is False)
+    assert sent.count(COORDINATOR_REPORT) == int(per_turn)
+
+
+@pytest.mark.parametrize("parts", [False, True])
+def test_absolute_path_request_keeps_report_guidance(parts: bool) -> None:
+    text = "/home/me/repo/README.md 파일을 수정해"
+    event = {"content": [{"type": "input_text", "text": text}] if parts else text}
+    add_coordinator_report(event, "kimi", journal_worker=False)
+    add_coordinator_report(event, "kimi", journal_worker=False)
+    value = event["content"]
+    sent = value[0]["text"] if isinstance(value, list) else value
+    assert isinstance(sent, str) and sent.endswith(text)
+    assert sent.count(COORDINATOR_REPORT) == 1

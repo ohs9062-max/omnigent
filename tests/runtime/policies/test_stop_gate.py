@@ -601,6 +601,7 @@ async def test_late_result_requires_verification_after_delivery(
         "deleted",
         "outside",
         "remote",
+        "remote_host",
         "redispatch",
         "new_goal",
         "new_dependency_goal",
@@ -629,7 +630,11 @@ def test_bound_verifier(
     else:
         target.write_text("one")
     store = conversation_store
-    parent = store.create_conversation(workspace=str(tmp_path))
+    if change == "remote_host":
+        monkeypatch.setattr("omnigent.host.identity.load_host_identity_if_present", lambda: None)
+    parent = store.create_conversation(
+        workspace=str(tmp_path), host_id="a" * 32 if change == "remote_host" else None
+    )
     sid = parent.id
     checker = store.create_conversation(parent_conversation_id=sid)
     journal = open_store(store)
@@ -679,7 +684,7 @@ def test_bound_verifier(
 
     returned("first")
     _verdict(store, sid, "passed", checker.id)
-    if change in ("remote", "outside"):
+    if change in ("remote", "remote_host", "outside"):
         assert "versions unavailable" in _stop(store, sid)[0]
         return
     assert _stop(store, sid) == []
@@ -815,3 +820,104 @@ def test_max_plan_versions_follow_only_transitive_dependencies(
     steps[1]["goal"] = "change the first prerequisite"
     changed = snapshot(parent, steps)
     assert {key for key in changed if changed[key] == unrelated[key]} == {"s0"}
+
+
+def test_ambiguous_verifier_title_requires_id(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = _worked(conversation_store)
+    _dispatch(conversation_store, sid, _CHECKER, "Build it")
+    _returned(conversation_store, sid, _CHECKER)
+    _verdict(conversation_store, sid, "passed", "Build it")
+    assert _stop(conversation_store, sid)
+    _verdict(conversation_store, sid, "passed", _CHECKER, n=2)
+    assert not _stop(conversation_store, sid)
+    assert _labels(conversation_store, sid) == {COMPLETION_LABEL: f"verified: {_CHECKER}"}
+
+
+def test_direct_work_cannot_claim_unbacked_pass(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = conversation_store.create_conversation().id
+    _plan(conversation_store, sid)
+    _status(conversation_store, sid, "build", "done")
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    assert _stop(conversation_store, sid)
+    assert not _stop(conversation_store, sid)
+    assert _labels(conversation_store, sid)[COMPLETION_LABEL].startswith("unresolved:")
+    _verdict(conversation_store, sid, "waived", n=2)
+    assert not _stop(conversation_store, sid)
+    assert _labels(conversation_store, sid) == {COMPLETION_LABEL: "waived: because"}
+
+
+def test_keyword_only_status_cannot_refresh_waiver(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = conversation_store.create_conversation().id
+    plan = {"name": "p", "steps": [*_PLAN["steps"], {"id": "tests", "name": "Test run"}]}
+    open_store(conversation_store).append(sid, "plan", plan, idempotency_key="plan")
+    _dispatch(conversation_store, sid, _WORKER)
+    _status(conversation_store, sid, "build", "done")
+    _verdict(conversation_store, sid, "waived")
+    _returned(conversation_store, sid, _WORKER)
+    _status(conversation_store, sid, "tests", "done")
+    assert any("verify the latest" in r for r in _stop(conversation_store, sid))
+
+
+def test_mixed_waiver_is_visible_in_completion(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = _checked(conversation_store)
+    plan = {"name": "p", "steps": [*_PLAN["steps"], {"id": "other", "name": "Other"}]}
+    open_store(conversation_store).append(sid, "plan", plan, idempotency_key="extra")
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    _verdict(conversation_store, sid, "waived", step="other")
+    assert not _stop(conversation_store, sid)
+    assert "waived" in _labels(conversation_store, sid)[COMPLETION_LABEL]
+
+
+def test_late_verdict_cannot_cover_new_dispatch(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = _checked(conversation_store)
+    _dispatch(conversation_store, sid, "later", "New work")
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    (reason,) = _stop(conversation_store, sid)
+    assert "work was delegated after" in reason
+
+
+def test_new_user_request_reopens_the_stop_check(conversation_store, on) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    store = conversation_store
+    conv = store.create_conversation()
+    _plan(store, conv.id)
+
+    def post(text: str, *, meta: bool = False) -> None:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="response",
+                    data=MessageData(
+                        role="user", is_meta=meta, content=[{"type": "input_text", "text": text}]
+                    ),
+                )
+            ],
+        )
+
+    post("continue")
+    assert evaluate_stop_gate(store, conv)
+    assert not evaluate_stop_gate(store, conv)
+    post("internal wake", meta=True)
+    assert not evaluate_stop_gate(store, conv)
+    post("continue")  # Equal text, different durable user request.
+    for _ in range(12):
+        post("internal wake", meta=True)
+    assert evaluate_stop_gate(store, conv)
+    assert COMPLETION_LABEL not in _labels(store, conv.id)
+    assert not evaluate_stop_gate(store, conv)
+    for _ in range(12):
+        post("internal wake", meta=True)
+    assert not evaluate_stop_gate(store, conv)

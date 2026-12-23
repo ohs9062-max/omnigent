@@ -19,6 +19,17 @@ from omnigent.server.routes.sessions.routes_hooks import _no_policy_allow_body
 _SESSION_ID = "4f5c2c3a1b6d4e0f9a8b7c6d5e4f3a2b"
 
 
+@pytest.fixture(autouse=True)
+def policy_free_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-harness_controls")
+
+
+def test_managed_server_never_grants_a_session_wide_allow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    caps = RuntimeCaps(native_hook_allow_cache_seconds=lambda: 60.0)
+    assert _no_policy_allow_body(caps, _SESSION_ID, None) == {"result": "POLICY_ACTION_ALLOW"}
+
+
 @pytest.fixture
 def frozen_policy_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep policy ages and cache expiry on the same fixed clock in fresh caches."""

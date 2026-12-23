@@ -1115,3 +1115,49 @@ async def test_wake_skipped_when_parent_inbox_already_drained(
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert wake_bodies == []
+
+
+@pytest.mark.asyncio
+async def test_wake_after_draining_and_reusing_child_announces_only_new_work() -> None:
+    """Between scheduling and POST the same child may finish a different dispatch."""
+    parent_id, child_id = uuid.uuid4().hex, uuid.uuid4().hex
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    notices: list[str] = []
+
+    class RecordingClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url.rstrip("/").endswith(f"/v1/sessions/{parent_id}/events"):
+                notices.append(kwargs["json"]["data"]["content"][0]["text"])
+            return self._Response()
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=RecordingClient(),  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    try:
+        for title in ("previous", "replacement"):
+            subagent_work.register_subagent_work(
+                parent_session_id=parent_id,
+                child_session_id=child_id,
+                agent="claude-native",
+                title=title,
+            )
+            ack = app.state.mark_subagent_terminal_and_wake(
+                child_id, status="completed", output=title, confirmed_completion=True
+            )
+            assert ack.delivered_now
+            if title == "previous":
+                assert inbox.get_nowait()["output"] == title
+                inbox.task_done()
+                subagent_work.unregister_subagent_work(child_id)
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert len(notices) == 1
+        assert "/replacement finished" in notices[0]
+        assert inbox.get_nowait()["output"] == "replacement"
+        inbox.task_done()
+        await asyncio.wait_for(inbox.join(), 1)
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)

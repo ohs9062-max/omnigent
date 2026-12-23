@@ -298,3 +298,26 @@ def test_load_then_read_auxiliary_file_reported_sequence(
             )
             == expected
         )
+
+
+@pytest.mark.parametrize(("managed", "journal"), [(False, True), (True, False), (True, True)])
+def test_framework_record_link_cannot_bypass_session_or_journal(
+    tmp_path: Path, isolated_home: Path, managed: bool, journal: bool
+) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    name = "project-records"
+    link = tmp_path / ".agents" / "skills" / name
+    link.parent.mkdir(parents=True)
+    link.symlink_to(FRAMEWORK_SKILLS_DIR / name)
+    spec = AgentSpec(
+        spec_version=1, skills_filter="all", tool_groups=ToolGroupsConfig(journal=journal)
+    )
+    result = _execute_skill_tool(
+        "load_skill",
+        {"name": name},
+        agent_spec=spec,
+        runner_workspace=tmp_path,
+        session_skills=frozenset({name}) if managed else frozenset(),
+    )
+    assert ("sys_journal_write_note" in result) is (managed and journal)

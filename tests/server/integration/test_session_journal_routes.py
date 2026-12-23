@@ -2031,3 +2031,102 @@ async def test_native_progress_is_restored_as_a_unit_or_read_on_demand(
     result = json.loads(response)
     assert result["entries"] == []
     assert result["unverified_native_progress"] == texts
+
+
+@pytest.mark.parametrize("app", [True], indirect=True)
+async def test_project_history_is_bound_to_local_managed_root(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.policies.builtins.harness_controls import HARNESS_CONTROLS_LABEL_KEY
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host = uuid.uuid4().hex
+
+    async def record(path="/repo", host_id=host, **kwargs):
+        sid = _session(db_uri, owner=RESERVED_USER_LOCAL, runner_token=None, **kwargs)
+        store.set_host_id(sid, host_id, workspace=path)
+        resp = await client.post(
+            f"/v1/sessions/{sid}/journal",
+            headers={ORCHESTRATION_SOURCE_HEADER: sid},
+            json=_write("note", {"body": "note " + sid}, sid),
+        )
+        assert resp.status_code == 200, resp.text
+        return sid
+
+    source = await record()
+    previous = await record()
+    other_project = await record()
+    store.set_conversation_project(other_project, uuid.uuid4().hex)
+    await record(labels={"omni_project": "other"})
+    await record("/repo/other")
+    await record("/repo-worktree")
+    await record(host_id=uuid.uuid4().hex)
+    await record(labels={HARNESS_CONTROLS_LABEL_KEY: "off"})
+    for _ in range(9):
+        child = await record(parent_conversation_id=source)
+
+    async def view(sid, caller):
+        return await client.get(
+            f"/v1/sessions/{sid}/journal/project", headers={ORCHESTRATION_SOURCE_HEADER: caller}
+        )
+
+    response = await view(source, source)
+    assert response.status_code == 200, response.text
+    assert set(response.json()) == {source, previous}
+    assert response.json()[previous][0]["content"]["body"] == "note " + previous
+    assert (await view(source, previous)).status_code == 403
+    assert (await view(child, child)).status_code == 403
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-harness_controls")
+    assert (await view(source, source)).status_code == 403
+
+
+@pytest.mark.parametrize("owner", [ALICE, RESERVED_USER_LOCAL])
+async def test_project_history_does_not_relay_private_records_to_shared_sessions(
+    client: httpx.AsyncClient, db_uri: str, owner: str
+) -> None:
+    sid = _session(db_uri, owner=owner)
+    response = await client.get(f"/v1/sessions/{sid}/journal/project", headers=_runner(sid, owner))
+    assert response.status_code == (401 if owner == RESERVED_USER_LOCAL else 403)
+
+
+async def test_resume_and_plan_read_distinguish_recorded_verdicts(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.native.request_context import fetch_work_state
+    from omnigent.runner.journal_tools import execute_journal_tool
+
+    client.headers.update(_headers())
+    sid = _session(db_uri)
+    url = f"/v1/sessions/{sid}/journal"
+    plan: dict[str, object] = {"name": "Verify", "steps": [{"id": "check", "name": "Check"}]}
+    response = await client.post(url, json=_write("plan", plan, "p"), headers=_runner(sid))
+    assert response.is_success, response.text
+    for verdict, state in (
+        ("waived", "done"),
+        ("unverified", "failed"),
+        ("failed", "failed"),
+        ("passed", "done"),
+        (None, "started"),
+    ):
+        content: dict[str, object] = {"status": state, "text": "evidence"}
+        if verdict:
+            content["verdict"] = verdict
+        if verdict == "passed":
+            content["verifier"] = "reviewer"
+        body = _write("status", content, verdict or "reset", step="check")
+        response = await client.post(url, json=body, headers=_runner(sid))
+        assert response.is_success, response.text
+        restored, _ = await fetch_work_state(client, sid)
+        result = await execute_journal_tool(
+            "sys_journal_read",
+            json.dumps({"kind": "plan", "limit": 1}),
+            server_client=client,
+            conversation_id=sid,
+        )
+        current = json.loads(result)["entries"][0]
+        assert current["step_status"] == {"check": state}
+        if verdict:
+            assert current["step_verdict"] == {"check": verdict}
+            assert f"recorded verdict={verdict}" in restored
+        else:
+            assert "step_verdict" not in current and "recorded verdict" not in restored

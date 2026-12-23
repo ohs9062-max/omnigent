@@ -252,6 +252,7 @@ from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
+    add_coordinator_report,
     build_instructions,
     build_instructions_nullable,
     raw_author_instructions,
@@ -1929,7 +1930,7 @@ def create_runner_app(
     _sign_in_watchers: dict[str, asyncio.Task[None]] = {}
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]] = {}
     _subagent_wake_pending: set[str] = set()
-    _last_rewake_notice: dict[str, str] = {}
+    _last_rewake_notice: dict[str, tuple[str, str]] = {}
     # Parents whose wake POST exhausted its bounded retries while their inbox
     # still held a sub-agent result (typically: the server was down when the
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
@@ -3098,6 +3099,25 @@ def create_runner_app(
             return explicit
         return runner_workspace.resolve() if runner_workspace is not None else None
 
+    def _remember_managed_context(
+        session_id: str, envelope: RunnerSessionInitEnvelope | None
+    ) -> None:
+        """Keep the skill offer and relaunch guidance on the same server decision."""
+        applies = envelope.harness_controls if envelope is not None else None
+        if envelope is None:
+            _session_init_envelopes.pop(session_id, None)
+        remember_session_skills(
+            session_id,
+            envelope.session_skills if envelope is not None else None,
+            harness_controls=applies is True,
+        )
+        resource_registry.set_harness_controls(
+            session_id,
+            applies,
+            record_guidance=_native_runtime._record_instructions(envelope, None),
+            worker=bool(envelope and envelope.snapshot.parent_session_id),
+        )
+
     async def _load_legacy_session_init_context() -> _SessionInitContext:
         await _get_server_version(server_client)
         return _SessionInitContext(envelope=None)
@@ -3144,7 +3164,6 @@ def create_runner_app(
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
-        remember_session_skills(session_id, envelope.session_skills)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -3533,10 +3552,7 @@ def create_runner_app(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
         )
-        resource_registry.set_harness_controls(
-            session_id,
-            init_context.envelope.harness_controls if init_context.envelope is not None else None,
-        )
+        _remember_managed_context(session_id, init_context.envelope)
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
         ):
@@ -4406,11 +4422,14 @@ def create_runner_app(
             and envelope.agent_id == agent_id
             and envelope.sub_agent_name == sub_agent_name
         ):
-            # The shared init saved only the first request's instructions. Save this
-            # request's value as well, so that its newer text or clear is not lost, but
-            # only when its envelope names the same session, as init itself requires.
+            # Joined requests can refresh provider content. The shared launch owns
+            # the management decision, role and source until a fresh initialization.
             remember_session_instructions(session_id, envelope.session_instructions)
-            remember_session_skills(session_id, envelope.session_skills)
+            remember_session_skills(
+                session_id,
+                envelope.session_skills,
+                harness_controls=resource_registry.harness_controls_apply(session_id) is True,
+            )
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -6043,7 +6062,7 @@ def create_runner_app(
             return (
                 _stranded_wake_kinds.get(parent_id) is delivery
                 and inbox is not None
-                and child_id in _unread_inbox_handle_ids(parent_id)
+                and (child_id, delivery.trigger_id) in _unread_inbox_sources(parent_id)
             )
 
         delivered = await _deliver_subagent_wake_post(
@@ -6063,8 +6082,11 @@ def create_runner_app(
         if delivered:
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
-            if delivery.is_rewake:
-                _last_rewake_notice[parent_id] = delivery.notice_key
+            # A fresh completion can repeat the prior recovery's text. It
+            # covers its own trigger, never another coalesced result.
+            last = _last_rewake_notice.get(parent_id)
+            if delivery.is_rewake or (last and last[0] == delivery.notice_key):
+                _last_rewake_notice[parent_id] = (delivery.notice_key, delivery.trigger_id)
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
@@ -6102,7 +6124,7 @@ def create_runner_app(
         notice_key = f"{notice}:{pending}"
         # Reconnecting retries a failed wake's kind, even when its caller uses the default.
         previous = _stranded_wake_kinds.get(session_id)
-        if is_rewake and notice_key == _last_rewake_notice.get(session_id):
+        if is_rewake and (notice_key, trigger_id) == _last_rewake_notice.get(session_id):
             return
         if previous and previous.trigger_id == trigger_id and not is_rewake:
             delivery = previous
@@ -6150,6 +6172,9 @@ def create_runner_app(
             for child_id in children.copy()
         )
 
+    def _wake_trigger(handle: str, status: str, work_id: str | None = None) -> str:
+        return f"subagent:{work_id}:{status}" if work_id else f"async:{handle}:{status}"
+
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
@@ -6165,7 +6190,7 @@ def create_runner_app(
                 pending=None,
             ),
             source_id=entry.child_session_id,
-            trigger_id=f"subagent:{entry.work_id}:{entry.status}",
+            trigger_id=_wake_trigger(entry.child_session_id, entry.status, entry.work_id),
             created_by=entry.created_by,
             is_rewake=is_rewake,
         )
@@ -6181,12 +6206,12 @@ def create_runner_app(
                 handle_id=handle_id, tool_name=tool_name, status=status, pending=None
             ),
             source_id=handle_id,
-            trigger_id=f"async:{handle_id}:{status}",
+            trigger_id=_wake_trigger(handle_id, status),
             created_by=None,
             is_rewake=is_rewake,
         )
 
-    def _unread_inbox_handle_ids(session_id: str) -> set[str]:
+    def _unread_inbox_sources(session_id: str) -> set[tuple[str, str]]:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
             return set()
@@ -6195,20 +6220,38 @@ def create_runner_app(
         for item in items:
             inbox.put_nowait(item)
             inbox.task_done()  # Balance this peek without completing the queued work.
-        return {handle_id for item in items if isinstance(handle_id := item.get("handle_id"), str)}
+        # A child handle survives redispatch. A wake is for a specific result.
+        sources = set()
+        for item in items:
+            handle = item.get("handle_id")
+            status = item.get("status")
+            if not isinstance(handle, str) or not isinstance(status, str):
+                continue
+            work = item.get("work_id") if item.get("type") == "sub_agent" else None
+            if work is None or isinstance(work, str):
+                sources.add((handle, _wake_trigger(handle, status, work)))
+        return sources
 
     def _schedule_latest_inbox_wake(session_id: str, *, is_rewake: bool = False) -> None:
         # Only a completion still waiting in the inbox is worth announcing.
-        unread = _unread_inbox_handle_ids(session_id)
+        unread = _unread_inbox_sources(session_id)
         latest_async = _latest_async_results.get(session_id)
-        if latest_async is not None and latest_async[1] not in unread:
+        if (
+            latest_async is not None
+            and (latest_async[1], _wake_trigger(latest_async[1], latest_async[3])) not in unread
+        ):
             _latest_async_results.pop(session_id, None)
             latest_async = None
         latest_work = latest_wake_eligible_subagent_work(
             [
                 entry
                 for entry in list_subagent_work(session_id)
-                if entry.delivered and entry.child_session_id in unread
+                if entry.delivered
+                and (
+                    entry.child_session_id,
+                    _wake_trigger(entry.child_session_id, entry.status, entry.work_id),
+                )
+                in unread
             ]
         )
         if latest_async is not None and (
@@ -7782,6 +7825,7 @@ def create_runner_app(
             # Compose instructions for direct-stream turns (dispatch is None;
             # background path pre-composes).
             _instr_body = body
+            report_spec = _turn_spec
             if dispatch is None:
                 with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError, ValueError):
                     _instr_entry_ds = (
@@ -7791,6 +7835,7 @@ def create_runner_app(
                     )
                     _instr_spec_ds = _unwrap_resolved_spec(_instr_entry_ds)
                     if _instr_spec_ds is not None:
+                        report_spec = _instr_spec_ds
                         _per_req_instr = cast(str | None, body.get("instructions"))
                         _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
                         _ic_ds = InstructionComposition(
@@ -7846,6 +7891,21 @@ def create_runner_app(
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
+            if (
+                body.get("role", "user") == "user"
+                and resource_registry.harness_controls_apply(conv_id) is True
+                and resource_registry.execution_source(conv_id) != "automation"
+                and not current_scheduled_run()
+            ):
+                add_coordinator_report(
+                    event_body,
+                    harness_name,
+                    journal_worker=(
+                        _is_sub_agent_session(conv_id)
+                        if isinstance(report_spec, AgentSpec) and report_spec.tool_groups.journal
+                        else None
+                    ),
+                )
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":

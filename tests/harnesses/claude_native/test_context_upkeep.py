@@ -189,3 +189,34 @@ async def test_fast_compaction_waits_for_fresh_forwarder_snapshot(
     await task
     assert shared.take_context_state(tmp_path, "compact") not in ("", "stale")
     assert not shared.take_context_state(tmp_path, "compact")
+
+
+@pytest.mark.parametrize("new_window", [None, 120_000])
+@pytest.mark.parametrize("reason", ["compaction", "resume", "rollover"])
+def test_relaunch_discards_unconsumed_state(tmp_path: Path, new_window, reason) -> None:
+    shared.write_compact_window(tmp_path, 120_000)
+    path = tmp_path / shared.CONTEXT_STATE_FILE
+    path.write_text(f"reason={reason}\nold session")
+    shared.write_compact_window(tmp_path, new_window)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_window", [None, 120_000])
+@pytest.mark.parametrize("old_window", [None, 120_000])
+async def test_inflight_state_does_not_overwrite_relaunched_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_window, old_window
+) -> None:
+    shared.write_compact_window(tmp_path, old_window)
+
+    async def capture(client, session_id, **kwargs):
+        if session_id == "new":
+            return "new session"
+        shared.write_compact_window(tmp_path, new_window)
+        assert await shared.write_context_state(client, "new", tmp_path, reason="resume")
+        return "old session"
+
+    monkeypatch.setattr("omnigent.native.request_context.build_context_state_block", capture)
+    async with httpx.AsyncClient() as client:
+        assert not await shared.write_context_state(client, "old", tmp_path, reason="resume")
+    assert shared.take_context_state(tmp_path, "resume") == "new session"

@@ -193,7 +193,8 @@ async def test_create_session_threads_workspace_to_pi_cwd(
         spec_version=1,
         name="pi-worktree-agent",
         skills_filter="none",
-        executor=ExecutorSpec(config={"harness": "pi"}),
+        # CWD resolution should not depend on live provider catalog discovery.
+        executor=ExecutorSpec(config={"harness": "pi"}, model="gpt-5.4-mini"),
     )
     harness_client = _ScriptedHarnessClient([])
     pm = _FakeProcessManager(harness_client)
@@ -264,7 +265,8 @@ async def test_create_session_threads_runner_workspace_to_pi_cwd_when_session_wo
         spec_version=1,
         name="pi-runner-workspace-agent",
         skills_filter="none",
-        executor=ExecutorSpec(config={"harness": "pi"}),
+        # CWD resolution should not depend on live provider catalog discovery.
+        executor=ExecutorSpec(config={"harness": "pi"}, model="gpt-5.4-mini"),
     )
     harness_client = _ScriptedHarnessClient([])
     pm = _FakeProcessManager(harness_client)
@@ -1723,7 +1725,9 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
 async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir(
+    managed: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1972,6 +1976,23 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
             _FakeResourceRegistry(),  # type: ignore[arg-type]
             lambda _sid, event: None,
             agent_spec=agent_spec,
+            session_init=RunnerSessionInitEnvelope.model_validate(
+                {
+                    "session_id": session_id,
+                    "agent_id": "agent_test",
+                    "protocol_version": 2,
+                    "server_version": "0.6.0.dev0",
+                    "harness_controls": True,
+                    "snapshot": {
+                        "created_at": 10,
+                        "updated_at": 11,
+                        "workspace": str(worktree),
+                        "labels": {CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY: "plan"},
+                    },
+                }
+            )
+            if managed
+            else None,
             server_client=_WorktreeSnapshotClient(),  # type: ignore[arg-type]
         )
         await asyncio.sleep(0)
@@ -2000,9 +2021,14 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         "mean the session snapshot workspace was ignored."
     )
     assert build_calls[0]["cwd"] != bundle_dir.resolve()  # never the spec-bundle dir
-    assert build_calls[0]["developer_instructions"] == (
-        f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-    )
+    startup = build_calls[0]["developer_instructions"]
+    base = f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    if managed:
+        assert startup.startswith(base)
+        assert startup.count("project_history=true") == 1
+        assert startup.count("알아야 할 것") == 1
+    else:
+        assert startup == base
 
     # Sandbox-override regression: the launched Codex terminal must inherit
     # the agent's sandbox: none rather than falling back to the platform

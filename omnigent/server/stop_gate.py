@@ -19,7 +19,7 @@ from omnigent.stores.session_journal_store import SessionJournalStore
 
 _logger = logging.getLogger(__name__)
 _ACTIVE_CHILD_STATUSES = ("running", "waiting")
-STOP_GATE_LABEL = "omnigent.stop_gate"  # "<reason-hash>:<blocks so far>"
+STOP_GATE_LABEL = "omnigent.stop_gate"  # "<reason-hash>[.<request-hash>]:<blocks>"
 COMPLETION_LABEL = "omnigent.completion"  # "unresolved: <reason>" when a stop passed unresolved
 _MAX_EVALUATIONS = 2  # Initial stop plus one correction for the same issue.
 _WAITING_INPUT = "plan waiting for required human input"
@@ -37,22 +37,19 @@ _CHILDREN_LISTED = 5
 
 def _verifier_child(verifier: str, dispatches: Sequence[JournalEntry]) -> str | None:
     """
-    Resolve a verifier to a delegated child: exact ID, unique ID prefix, or exact title.
+    Resolve a verifier to a delegated child: exact ID, unique ID prefix, or unique exact title.
 
     :param verifier: What the coordinator wrote, e.g. ``"Verify build"``.
     :param dispatches: The session's ``dispatch`` entries, newest first.
-    :returns: The child's session ID, the newest one when a title repeats.
+    :returns: The child's session ID, or None for a missing or ambiguous reference.
     """
     children = [d.content["child"] for d in dispatches]
     if verifier in children:
         return verifier
+    matches = {d.content["child"] for d in dispatches if d.content.get("title") == verifier}
     if len(verifier) >= _CHILD_PREFIX_MIN:
-        matches = {child for child in children if child.startswith(verifier)}
-        if len(matches) == 1:
-            return matches.pop()
-    return next(
-        (d.content["child"] for d in dispatches if d.content.get("title") == verifier), None
-    )
+        matches.update(child for child in children if child.startswith(verifier))
+    return matches.pop() if len(matches) == 1 else None
 
 
 def _current_events(
@@ -87,11 +84,10 @@ def _current_events(
 def _judge_verification(
     dispatches: list[JournalEntry],
     results: list[JournalEntry],
-    conversation_id: str,
     steps: Sequence[dict[str, Any]],
     latest: Mapping[str, JournalEntry],
     versions: Mapping[str, str],
-    store: ConversationStore,
+    latest_request: str | None,
 ) -> tuple[str | None, str | None]:
     """
     Judge delegated work's verification from what the journal recorded.
@@ -140,11 +136,6 @@ def _judge_verification(
     verifiers = {child for _, _, child in passed}
     problems: list[str] = []
     verified = None
-    latest_request = None
-    if passed and any(d.content.get("request_fingerprint") for d in dispatches):
-        from omnigent.server.subagent_activity import latest_request_version
-
-        latest_request = latest_request_version(store, conversation_id)
     # A delayed response start/return from an older dispatch is not a new input.
     # Keep the latest original even if the corresponding attempt falls off the page.
     by_child = {}
@@ -167,7 +158,10 @@ def _judge_verification(
     for step, verifier, child in passed:
         problem = None
         if child is None:
-            problem = f"{verifier!r} is not a sub-agent of this session"
+            problem = (
+                f"{verifier!r} is not a sub-agent of this session or is ambiguous; "
+                "use a unique session ID"
+            )
         elif child not in by_child or (
             child not in pinned and any(c == child for c, _ in attempts)
         ):
@@ -196,6 +190,11 @@ def _judge_verification(
                 r.position > own.position and r.content["child"] not in verifiers for r in results
             ):
                 problem = f"other work came back after {verifier!r} finished; verify it again"
+            elif any(
+                d.position > own.position and d.content["child"] not in verifiers
+                for d in dispatches
+            ):
+                problem = f"work was delegated after {verifier!r} finished; verify it again"
             elif latest[step["id"]].position <= own.position:
                 problem = "verify the latest delegation and record its outcome before finishing"
             elif work and not all(
@@ -245,11 +244,11 @@ def _judge_verification(
             return problem, None
         else:
             problems.append(problem)
-    if verified and not problems:
-        return None, verified
     waived = next((c for _, c in done if c.get("verdict") == "waived"), None)
     if waived is not None and not problems:
         return None, f"waived: {waived.get('text')}"
+    if verified and not problems:
+        return None, verified
     why = "; ".join(problems) or "the step is done without a verdict"
     titles = {r.content["child"]: "" for r in results}
     titles.update(
@@ -266,15 +265,22 @@ def _judge_verification(
 
 
 def _stop_gate_state(
-    conversation_store: ConversationStore, conv: Conversation
-) -> tuple[list[str], tuple[int | None, int | None], str | None]:
+    conversation_store: ConversationStore, conv: Conversation, *, counting: bool = False
+) -> tuple[list[str], tuple[int | None, int | None], str | None, str | None]:
     """
     List the mechanical reasons a stop should be blocked, empty when it may proceed.
 
     :param conversation_store: Source of child sessions and the journal's database.
     :param conv: The session that is about to stop.
-    :returns: Unresolved reasons and the run and latest delegation event positions.
+    :returns: Reasons, run and event positions, verdict and current request fingerprint.
     """
+    from omnigent.server.subagent_activity import latest_request_version
+
+    # A pinned verification already reads the latest request. Reuse that page
+    # when scoping the correction budget, even if it contained no user input.
+    checked_request = False
+    current_request = None
+
     outcome: str | None = None
     reasons: list[str] = []
     child_ids = conversation_store.list_child_conversation_ids_by_parent([conv.id]).get(
@@ -330,48 +336,57 @@ def _stop_gate_state(
                 )
             reasons.append(reason)
         steps = plan.content.get("steps", [])
-        if (
-            not delegated
-            and not waiting
-            and any(
+        # Only explicit verdicts can attest to a delegation or renew a waiver.
+        verdicts = [
+            statuses[step["id"]]
+            for step in steps
+            if step["id"] in statuses
+            and statuses[step["id"]].content.get("verdict") in ("passed", "waived")
+        ]
+        if not delegated and not waiting:
+            if any(
                 s.get("verify_files")
-                and statuses.get(s["id"])
-                and statuses[s["id"]].content.get("status") == "done"
+                and s["id"] in done
                 and statuses[s["id"]].content.get("verdict") != "waived"
                 for s in steps
-            )
-        ):
-            reasons.append("File verification needs an independent dispatch")
+            ):
+                reasons.append("File verification needs an independent dispatch")
+            elif any(entry.content["verdict"] == "passed" for entry in verdicts):
+                reasons.append("A passed verdict needs an independent dispatch")
+            elif verdicts:
+                outcome = f"waived: {verdicts[0].content.get('text')}"
         if delegated and not waiting:
             active, results = _current_events(journal, conv.id, start)
+            checked_request = any(v.content["verdict"] == "passed" for v in verdicts) and any(
+                entry.content.get("request_fingerprint") for entry in active
+            )
+            if checked_request:
+                current_request = latest_request_version(conversation_store, conv.id)
             problem, outcome = _judge_verification(
                 active,
                 results,
-                conv.id,
                 steps,
                 statuses,
-                snapshot(conv, steps),
-                conversation_store,
+                snapshot(conv, steps, conversation_store),
+                current_request,
             )
             if problem:
                 reasons.append(problem)
-            checks = [
-                statuses.get(step["id"])
-                for step in plan.content.get("steps", [])
-                if (step["id"] in statuses and statuses[step["id"]].content.get("verdict"))
-                or step["id"].casefold() in {"verify", "verification"}
-                or _VERIFY_WORDS.search(f"{step.get('name', '')} {step.get('goal', '')}")
-            ]
             if not problem and not open_steps and event_position is not None:
                 # A slow child can return after a faster sibling has been checked.
                 event_position = active[0].position if active else event_position
                 if results:
                     event_position = max(event_position, results[0].position)
-                if not any(check and check.position > event_position for check in checks):
+                if not any(check.position > event_position for check in verdicts):
                     reasons.append(
                         "verify the latest delegation and record its outcome before finishing"
                     )
-    return reasons, (start, event_position), outcome
+    if counting and reasons and reasons != [_WAITING_INPUT] and not checked_request:
+        try:
+            current_request = latest_request_version(conversation_store, conv.id)
+        except Exception:
+            _logger.warning("Cannot scope stop budget to a new request", exc_info=True)
+    return reasons, (start, event_position), outcome, current_request
 
 
 def stop_gate_reasons(conversation_store: ConversationStore, conv: Conversation) -> list[str]:
@@ -400,8 +415,10 @@ def evaluate_stop_gate(conversation_store: ConversationStore, conv: Conversation
             root = conversation_store.get_conversation(conv.root_conversation_id) or conv
         if not harness_controls_apply(conv.labels, root.labels):
             return []
-        reasons, scope, outcome = _stop_gate_state(conversation_store, conv)
-        return _apply_block_cap(conversation_store, conv.id, reasons, scope, outcome)
+        reasons, scope, outcome, request = _stop_gate_state(
+            conversation_store, conv, counting=True
+        )
+        return _apply_block_cap(conversation_store, conv.id, reasons, scope, outcome, request)
     except Exception:
         _logger.warning("stop gate evaluation failed; allowing the stop", exc_info=True)
         _record(conversation_store, conv.id, set_={COMPLETION_LABEL: "unresolved: gate error"})
@@ -431,6 +448,7 @@ def _apply_block_cap(
     reasons: list[str],
     scope: tuple[int | None, int | None],
     outcome: str | None,
+    request: str | None,
 ) -> list[str]:
     """Count blocks per reason in the session's labels; at the cap let the stop through."""
     have = store.get_labels(conversation_id, (STOP_GATE_LABEL, COMPLETION_LABEL))
@@ -459,7 +477,12 @@ def _apply_block_cap(
     identity = text if scope == (None, None) else f"{scope}:{text}"
     digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:8]
     seen, _, count = have.get(STOP_GATE_LABEL, "").partition(":")
-    blocks = int(count) if seen == digest and count.isdigit() else 0
+    # A missing request (old server, tool-only page) cannot renew the budget.
+    reason, _, prior_request = seen.partition(".")
+    changed = request is not None and request[:16] != prior_request
+    blocks = int(count) if reason == digest and not changed and count.isdigit() else 0
+    if request:
+        digest += "." + request[:16]
     if blocks + 1 >= _MAX_EVALUATIONS:
         outcome = f"unresolved: {text}"[:200]
         if have.get(COMPLETION_LABEL) != outcome:

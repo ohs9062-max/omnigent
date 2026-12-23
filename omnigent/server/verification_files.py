@@ -9,14 +9,23 @@ from functools import cache
 from typing import Any
 
 from omnigent.entities import Conversation
+from omnigent.host.identity import workspace_host_matches
 from omnigent.policies.builtins.harness_controls import workspace_file_version
+from omnigent.runner.routing import file_probe_workspace
 from omnigent.server.auth import local_single_user_enabled
+from omnigent.stores.conversation_store import ConversationStore
 
 
-def snapshot(parent: Conversation, steps: Sequence[dict[str, Any]]) -> dict[str, str]:
+def snapshot(
+    parent: Conversation, steps: Sequence[dict[str, Any]], store: ConversationStore | None = None
+) -> dict[str, str]:
     """Fingerprint each declared set once, with an explicit unknown for missing evidence."""
     targets = {s["id"]: s["verify_files"] for s in steps if s.get("verify_files")}
-    root = parent.workspace if targets and local_single_user_enabled() else None
+    root = None
+    if targets and local_single_user_enabled():
+        workspace, host = file_probe_workspace(parent, store)
+        if workspace and workspace_host_matches(host):
+            root = workspace
     versions = {
         path: workspace_file_version(root, path)
         for path in {p for files in targets.values() for p in files}

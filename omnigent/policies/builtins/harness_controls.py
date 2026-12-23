@@ -252,6 +252,14 @@ def _git_subcommand(argv: list[str], index: int) -> int | None:
     return at if at < len(argv) else None
 
 
+_MANAGED_SHELLS = SHELL_TOOLS | {"exec_command"}
+
+
+def _managed_command(name: str, args: _Json) -> object:
+    """Use the same command field for approval, read evidence and invalidation."""
+    return args.get("cmd" if name == "exec_command" else "command")
+
+
 def _shell_approval_rule(event: _Json) -> _Json | None:
     """
     Gate the shell commands AGENTS.md requires approval for; DENY hook bypass and main force-push.
@@ -259,9 +267,41 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
     DENY beats ASK across the whole command, so ``cd x && git push --no-verify`` is DENY.
     """
     name, args = _tool_call(event)
-    command = args.get("command")
-    if name not in SHELL_TOOLS or not isinstance(command, str):
+    command = _managed_command(name, args)
+    if name not in _MANAGED_SHELLS or not isinstance(command, str):
         return None
+    decision = _command_decision(command)
+    workspace = event.get("_document_workspace")
+    if not workspace or (decision and decision["result"] == "DENY"):
+        return decision
+    if not any(s in command for s in ("sh", "python", ".py", "source ", ". ")):
+        return decision
+    from omnigent.policies.builtins._local_scripts import script_commands
+
+    cwd = event["data"].get("cwd") or workspace
+    workdir = args.get("workdir")
+    if isinstance(cwd, str) and isinstance(workdir, str):
+        cwd = posixpath.join(cwd, workdir)
+    if not isinstance(cwd, str):
+        return decision
+    try:
+        for source in script_commands(command, workspace, cwd, event.get("_script_host_id")):
+            nested = _command_decision(source)
+            if nested:
+                result = nested["result"]
+                if result == "DENY" or decision is None:
+                    decision = _decision(
+                        result, "Local script contains a gated command. " + nested["reason"]
+                    )
+                if result == "DENY":
+                    break
+    except (ValueError, OSError, RuntimeError, ImportError):
+        # A failed script probe must never erase the outer command's approval.
+        _logger.warning("Local script inspection unavailable")
+    return decision
+
+
+def _command_decision(command: str) -> _Json | None:
     if not any(hint in command for hint in _RISKY_HINT_TOKENS):
         return None
     heads: list[tuple[list[str], int, str]] = []
@@ -289,7 +329,6 @@ def _shell_approval_rule(event: _Json) -> _Json | None:
 # Required documents before long work (P0-4, D04). A session (or the label copied from its
 # root) lists documents. Count successful reads before a plan, spawn, or background call.
 REQUIRED_DOCS_LABEL_KEY = "omnigent.required_docs"
-_DOC_SHELLS = SHELL_TOOLS | {"exec_command"}
 _READ_TOOLS = frozenset({"Read", "read_file", "view", "sys_os_read"})
 _DOC_WRITERS = (
     NATIVE_WRITE_TOOLS
@@ -297,7 +336,7 @@ _DOC_WRITERS = (
     | ACP_FS_WRITE_TOOLS
     | {"sys_os_write", "sys_os_edit"}
 )
-DOCUMENT_RESULT_TOOLS = _DOC_SHELLS | _READ_TOOLS | _DOC_WRITERS
+DOCUMENT_RESULT_TOOLS = _MANAGED_SHELLS | _READ_TOOLS | _DOC_WRITERS
 _LONG_WORK_TOOLS = frozenset(
     {
         "sys_session_create",
@@ -327,8 +366,8 @@ def _read_paths(name: str, args: _Json) -> list[str]:
     if name in _READ_TOOLS:
         path = args.get("file_path", args.get("path"))
         return [path] if isinstance(path, str) else []
-    command = args.get("cmd" if name == "exec_command" else "command")
-    if name not in _DOC_SHELLS or not isinstance(command, str):
+    command = _managed_command(name, args)
+    if name not in _MANAGED_SHELLS or not isinstance(command, str):
         return []
     # Only count plain reader invocations. Conditional commands, redirects and
     # scripts can succeed without producing any of the requested file contents.
@@ -387,6 +426,17 @@ def workspace_file_version(workspace: str | None, doc: str) -> str | None:
     return hashlib.sha256(str(stamp).encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _local_document_workspace(event: _Json) -> str | None:
+    """Only inspect local metadata after identifying a relevant document event."""
+    workspace = event.get("_document_workspace")
+    if workspace and event.get("_script_host_id"):
+        from omnigent.host.identity import workspace_host_matches
+
+        if not workspace_host_matches(event["_script_host_id"]):
+            return None
+    return workspace
+
+
 def _current_read(value: object, workspace: str | None, doc: str) -> bool:
     """Require a fresh read when a known file disappeared or its stamp changed."""
     if not _read_evidence(value):
@@ -417,8 +467,8 @@ def _returned_span(name: str, args: _Json, result: object, text: str) -> _Json:
         span["truncated"] = True
         return span
     first = file.get("startLine", file.get("offset", args.get("offset", 1)))
-    if name in _DOC_SHELLS:
-        command = args.get("cmd" if name == "exec_command" else "command")
+    if name in _MANAGED_SHELLS:
+        command = _managed_command(name, args)
         if not isinstance(command, str):
             return span
         argv = shlex.split(command)
@@ -454,10 +504,10 @@ def _note_document_result(
     name, args = _tool_call({"data": request})
     if name not in DOCUMENT_RESULT_TOOLS:
         return None
-    workspace = event.get("_document_workspace")
+    workspace = event.get("_document_root") or event.get("_document_workspace")
     cwd = request.get("cwd") or workspace
     cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else ""
-    workdir = args.get("workdir", cwd) if name in _DOC_SHELLS else cwd
+    workdir = args.get("workdir", cwd) if name in _MANAGED_SHELLS else cwd
     if not isinstance(workdir, str) or (not cwd and workdir):
         return None
     writing = name in _DOC_WRITERS
@@ -468,8 +518,11 @@ def _note_document_result(
         targets = [path] if isinstance(path, str) else []
     else:
         targets = _read_paths(name, args)
-    paths = {posixpath.normpath(posixpath.join(cwd, workdir, path)) for path in targets}
-    matched = {doc for doc in docs if posixpath.normpath(posixpath.join(cwd, doc)) in paths}
+    originals = [posixpath.join(cwd, workdir, path) for path in targets]
+    paths = {posixpath.normpath(path) for path in originals}
+    # Labels are relative to the session workspace. Only tool arguments use cwd.
+    root = workspace or cwd
+    matched = {doc for doc in docs if posixpath.normpath(posixpath.join(root, doc)) in paths}
     if not matched:
         return None
     result = data.get("result")
@@ -517,7 +570,7 @@ def _note_document_result(
     contents = dict.fromkeys(matched, body)
     if len(targets) > 1:
         # A concatenated stream cannot show which files had nonempty output.
-        command = args.get("cmd" if name == "exec_command" else "command")
+        command = _managed_command(name, args)
         if not isinstance(command, str) or shlex.split(command)[0] not in {"head", "tail"}:
             return None
         sections = re.split(r"(?m)^==> (.*?) <==\r?\n", body)
@@ -534,16 +587,20 @@ def _note_document_result(
         contents = {
             doc: by_path[path]
             for doc in matched
-            if (path := posixpath.normpath(posixpath.join(cwd, doc))) in by_path
+            if (path := posixpath.normpath(posixpath.join(root, doc))) in by_path
         }
     updates = []
     recorded: dict[str, object] = {}
+    local = _local_document_workspace(event)
     for doc, text in sorted(contents.items()):
-        version = workspace_file_version(workspace, doc)
-        if (
-            workspace
-            and not posixpath.isabs(doc)
-            and posixpath.normpath(cwd) != posixpath.normpath(workspace)
+        version = workspace_file_version(local, doc)
+        # A symlink followed by ".." may refer to a different physical file.
+        # Only inspect paths which would otherwise earn local read credit.
+        if local and any(
+            ".." in path.split("/")
+            and posixpath.normpath(path) == posixpath.normpath(posixpath.join(root, doc))
+            and (not version or workspace_file_version(local, path) != version)
+            for path in originals
         ):
             continue
         key = _read_key(conversation_id, doc)
@@ -584,7 +641,7 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
         return _note_document_result(event, conversation_id, docs)
     name, args = _tool_call(event)
     long_work = name in _LONG_WORK_TOOLS or (
-        name in SHELL_TOOLS and args.get("run_in_background") is True
+        name in _MANAGED_SHELLS and args.get("run_in_background") is True
     )
     if not long_work:
         return None
@@ -592,12 +649,13 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
     fallback: dict[str, object] = (
         {} if "session_state" in event else _session_reads.get(conversation_id, {})
     )
+    local = _local_document_workspace(event)
     missing = [
         doc
         for doc in docs
         if not _current_read(
             persisted.get(_read_key(conversation_id, doc), fallback.get(doc)),
-            event.get("_document_workspace"),
+            local,
             doc,
         )
     ]
@@ -613,8 +671,9 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
 # Add later P0 tool-call rules here; the first non-None decision wins.
 _RULES: tuple[Callable[[_Json], _Json | None], ...] = (
     _deny_approval_skipping_spawn,
-    _shell_approval_rule,
+    # Missing evidence must block before a background command can ask for approval.
     _required_docs_before_long_work,
+    _shell_approval_rule,
 )
 
 
@@ -626,8 +685,14 @@ def harness_controls(event: _Json, config: dict[str, str] | None = None) -> _Jso
     :param event: V0 policy event; each rule reads what it needs (tool call, labels, usage).
     :returns: The first rule's decision, else ALLOW (also when a rule raises).
     """
-    if config and config.get("workspace"):
-        event = {**event, "_document_workspace": config["workspace"]}
+    if config and config.get("document_root"):
+        event = {**event, "_document_root": config["document_root"]}
+    elif config and config.get("workspace"):
+        event = {
+            **event,
+            "_document_workspace": config["workspace"],
+            "_script_host_id": config.get("script_host_id"),
+        }
     if not isinstance(event.get("data"), dict):
         return _ALLOW
     if event.get("type") == "tool_result":

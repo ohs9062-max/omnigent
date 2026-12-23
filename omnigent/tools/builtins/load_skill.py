@@ -50,6 +50,7 @@ class LoadSkillTool(Tool):
         """
         all_skills = list(skills)
         from omnigent.spec.parser import discover_host_skills
+        from omnigent.spec.skill_sources import is_session_framework_link
 
         try:
             discovery_root = agent_root or Path.cwd()
@@ -61,7 +62,9 @@ class LoadSkillTool(Tool):
 
         bundled_names = {s.name for s in skills}
         for hs in host_skills:
-            if hs.name not in bundled_names:
+            if hs.name not in bundled_names and not is_session_framework_link(
+                hs.name, hs.skill_dir
+            ):
                 all_skills.append(hs)
         discovered_names = {skill.name for skill in all_skills}
         all_skills.extend(

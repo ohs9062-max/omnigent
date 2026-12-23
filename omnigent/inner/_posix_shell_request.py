@@ -81,7 +81,11 @@ def _stop_launcher(process: subprocess.Popen[bytes]) -> None:
 class StandaloneShellRequest:
     """Dispose of every shell's brokers and scratch state instead of sharing them."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, track_background: bool | None = None) -> None:
+        self._session_stamp = track_background
+        self._track_background = (
+            _controls_stamped() if track_background is None else track_background
+        )
         self.cancelled = threading.Event()
         self._admitted = False
         # Background processes (pid -> start stamp) a stamped, successful command left alive.
@@ -188,6 +192,14 @@ class StandaloneShellRequest:
             raise RuntimeError("A shell request can only run once")
         deadline = time.monotonic() + _STARTUP_TIMEOUT_S
         self._check(deadline)
+        if self._session_stamp is not None:
+            from omnigent.runner.identity import HARNESS_CONTROLS_ENV_VAR
+
+            command_env = command_env.copy()
+            if self._session_stamp:
+                command_env[HARNESS_CONTROLS_ENV_VAR] = "1"
+            else:
+                command_env.pop(HARNESS_CONTROLS_ENV_VAR, None)
         token = secrets.token_hex(32)
         config: dict[str, object] = {
             "token": token,
@@ -195,6 +207,7 @@ class StandaloneShellRequest:
             "cwd": str(cwd),
             "env": command_env,
             "separate_group": not policy.active,
+            "adopt_orphans": self._track_background and not policy.active,
         }
         if policy.egress_relay_port is not None or policy.egress_socket_path is not None:
             if policy.egress_relay_port is None or policy.egress_socket_path is None:
@@ -267,7 +280,7 @@ class StandaloneShellRequest:
                     raise OSError("Shell bootstrap returned an invalid encoding") from exc
                 # The separate command leader already exists behind its admission gate.
                 refresh_process_tree(process)
-                if _controls_stamped():
+                if self._track_background:
                     groups = command_groups(process)
                 capture = BoundedPipeCapture(
                     process.stdout, process.stderr, encoding=encoding, max_chars=max_output
@@ -306,6 +319,9 @@ class StandaloneShellRequest:
                             continue
                         outputs = capture.result()
                         if all(output.decoding_error is None for output in outputs):
+                            # The bootstrap still owns adopted descendants until completion.
+                            if groups is not None:
+                                self.survivors = surviving_identities(process)
                             self._send(
                                 parent,
                                 f"complete:{token}\n".encode("ascii"),
@@ -317,8 +333,6 @@ class StandaloneShellRequest:
                 if process is not None:
                     try:
                         if completed:
-                            if groups is not None:
-                                self.survivors = surviving_identities(process, groups)
                             try:
                                 process.wait(timeout=_DRAIN_TIMEOUT_S)
                             except BaseException:

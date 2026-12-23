@@ -798,3 +798,34 @@ curl -X POST http://localhost:6767/v1/policies \
 | `DELETE` | `/v1/policies/{policy_id}` | Remove a policy |
 
 `GET /v1/policy-registry` lists all discoverable policies with parameter schemas -- useful for building admin UIs.
+
+### Managed document evidence
+
+With harness controls enabled, the policy builder considers the session's
+`omnigent.required_docs` label and label declarations on the root and resolved
+sub-agent specs, including a label-only spec. A root declaration takes precedence
+when both declare the same key. A stored session value takes precedence over a
+default. The first matching tool result must reach the engine even before it has
+seeded the default. Read evidence belongs to the session that received the text.
+
+Document names resolve against the session workspace. Tool paths resolve
+against the request working directory and shell workdir. A remote workspace is
+a string for path comparison only. Local metadata checks require single-user
+mode and, when supplied, a matching host identity.
+
+### Native hook allow windows
+
+Claude and Codex share one expiry across hook phases within a native session.
+With `harness_controls` enabled, the server omits `allow_cache_seconds` even
+on policy-free results and prompts. This also covers opted-out trees because
+the fast path does not load all tree labels. With controls disabled the
+configured cache still applies. A previously issued window can persist until
+invalidation or expiry (at most 300 seconds).
+
+For file probes, a worker without a workspace or host can use its root's
+workspace when both are pinned to the same runner and no project ID conflicts.
+An explicit worker path takes precedence. A shared runner's host binding still
+limits local inspection. This does not import the parent's read evidence.
+Local literal script inspection follows internal parent references through
+real directories only. It reuses source text across working directories
+and evaluates the launcher separately in each directory within the probe budget.

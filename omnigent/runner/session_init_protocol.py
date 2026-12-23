@@ -108,7 +108,7 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
-    # The server's per-session harness-controls decision; older servers leave it out (off).
+    # Modern servers send True or False. Absence preserves legacy worker token defaults.
     harness_controls: bool | None = None
     # The revision the server stamps on this session's turns, for the spec this init
     # loads. Left out by older servers; the runner then records none, as before.

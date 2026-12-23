@@ -1348,7 +1348,9 @@ async def test_drain_inbox_requeues_and_defers_receipts_on_failure(
 
     monkeypatch.setattr(tool_dispatch, "_evaluate_subagent_inbox_output", evaluate)
     monkeypatch.setattr(tool_dispatch, "_cleanup_drained_subagent_work", cleanup)
-    monkeypatch.setattr(tool_dispatch, "_format_async_task_item", lambda p: p["work_id"])
+    monkeypatch.setattr(
+        tool_dispatch, "_format_async_task_item", lambda p, *, source_item_id: p["work_id"]
+    )
 
     with pytest.raises(asyncio.CancelledError):
         await tool_dispatch._drain_inbox(inbox)
@@ -1387,7 +1389,9 @@ async def test_drain_inbox_requeues_only_unreceipted_items_when_cleanup_fails(
 
     monkeypatch.setattr(tool_dispatch, "_evaluate_subagent_inbox_output", evaluate)
     monkeypatch.setattr(tool_dispatch, "_cleanup_drained_subagent_work", cleanup)
-    monkeypatch.setattr(tool_dispatch, "_format_async_task_item", lambda p: p["work_id"])
+    monkeypatch.setattr(
+        tool_dispatch, "_format_async_task_item", lambda p, *, source_item_id: p["work_id"]
+    )
 
     with pytest.raises(RuntimeError):
         await tool_dispatch._drain_inbox(inbox)

@@ -425,6 +425,11 @@ def _no_policy_allow_body(
         ``{"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 42.5}``.
     """
     body: dict[str, object] = {"result": "POLICY_ACTION_ALLOW"}
+    # Native shells share one expiry across prompt, result and tool-call hooks.
+    # A policy-free result cannot authorize the next managed tool call. Match
+    # the coarse TOOL_CALL guard in any_policies_apply, including tree opt-outs.
+    if harness_controls_apply():
+        return body
     resolver = caps.native_hook_allow_cache_seconds
     if resolver is None:
         return body

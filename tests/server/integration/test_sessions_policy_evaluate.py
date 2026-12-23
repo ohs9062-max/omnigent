@@ -1879,3 +1879,81 @@ async def test_authenticated_evaluate_route_sql_budget(
     assert len(statements) == _EVALUATE_ROUTE_SQL_BUDGET, [
         s.split("\n")[0][:80] for s in statements
     ]
+
+
+async def test_native_stop_gate_rejects_unbacked_verdict_then_records_waiver(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.session_journal import open_store
+    from omnigent.server.stop_gate import COMPLETION_LABEL
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    agent = await create_test_agent(client)
+    sid = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    journal = open_store(store)
+    assert journal is not None
+    await asyncio.to_thread(
+        journal.append,
+        sid,
+        "plan",
+        {"name": "p", "steps": [{"id": "verify", "name": "Verify"}]},
+        idempotency_key="p",
+    )
+    await asyncio.to_thread(
+        journal.append,
+        sid,
+        "status",
+        {"status": "done", "text": "ok", "verdict": "passed", "verifier": "missing"},
+        step="verify",
+        idempotency_key="v",
+    )
+    url = f"/v1/sessions/{sid}/policies/evaluate"
+    body = {"event": {"type": "STOP_GATE", "data": {}, "context": {}}}
+    first = (await client.post(url, json=body)).json()
+    assert first["result"] == "POLICY_ACTION_DENY"
+    assert "independent dispatch" in first["reason"]
+    assert (await client.post(url, json=body)).json()["result"] == "POLICY_ACTION_ALLOW"
+    labels = await asyncio.to_thread(store.get_labels, sid, (COMPLETION_LABEL,))
+    assert labels[COMPLETION_LABEL].startswith("unresolved:")
+    await asyncio.to_thread(
+        store.append,
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="followup",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Resume verification"}]
+                ),
+            )
+        ],
+    )
+    assert (await client.post(url, json=body)).json()["result"] == "POLICY_ACTION_DENY"
+    assert (await client.post(url, json=body)).json()["result"] == "POLICY_ACTION_ALLOW"
+    await asyncio.to_thread(
+        journal.append,
+        sid,
+        "status",
+        {"status": "done", "text": "typo", "verdict": "waived"},
+        step="verify",
+        idempotency_key="w",
+    )
+    assert (await client.post(url, json=body)).json()["result"] == "POLICY_ACTION_ALLOW"
+    labels = await asyncio.to_thread(store.get_labels, sid, (COMPLETION_LABEL,))
+    assert labels[COMPLETION_LABEL] == "waived: typo"
+
+
+async def test_managed_result_never_opens_cross_phase_allow_window(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    _patch_allow_cache(monkeypatch, lambda: 30.0)
+    agent = await create_test_agent(client)
+    sid = await _create_session(client, agent["id"])
+    url = f"/v1/sessions/{sid}/policies/evaluate"
+    result = await client.post(url, json=_tool_result_request("ok"))
+    assert result.status_code == 200
+    assert result.json() == {"result": "POLICY_ACTION_ALLOW"}

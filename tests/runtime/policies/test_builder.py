@@ -3,10 +3,8 @@ Tests for :func:`build_policy_engine` (Phase 2).
 
 Covers:
 
-- Zero-guardrails path: ``spec.guardrails is None`` → no-op
-  engine with empty policies and labels.
-- Empty-guardrails path: ``guardrails: {}`` → no-op engine
-  but with spec-declared ask_timeout.
+- Without declared guardrails the mandatory approval and managed controls remain.
+- Empty guardrails preserve the spec-declared ask_timeout.
 - Declared policies round-trip from spec to engine in YAML
   order.
 - Initial label seeding via UPSERT: writes only for keys
@@ -90,7 +88,10 @@ def _write_spec(
     return tmp_path
 
 
-# ── Zero-guardrails (engine stays alive but is a no-op) ─
+# The default pipeline includes both managed policies after the approval guards.
+_DEFAULT_MANAGED_POLICIES = ["__harness_controls", "__worker_routing"]
+
+# ── Zero user-declared guardrails ─
 
 
 def test_build_without_guardrails_returns_noop_engine(
@@ -123,6 +124,7 @@ name: no-guardrails
     assert [p.spec.name for p in engine.policies] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
     assert engine.label_defs == {}
     assert engine.labels == {}
@@ -218,7 +220,11 @@ def test_scheduled_task_review_follows_the_session_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        scheduled,
+        *_DEFAULT_MANAGED_POLICIES,
+    ]
     if reviewed:
         # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
         function = "ask_on_scheduled_task_change"
@@ -249,7 +255,11 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        scheduled,
+        *_DEFAULT_MANAGED_POLICIES,
+    ]
 
 
 def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
@@ -273,6 +283,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
     assert [p.spec.name for p in engine.policies] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
 
 
@@ -303,6 +314,7 @@ guardrails: {}
     assert [p.spec.name for p in engine.policies] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
     assert engine.label_defs == {}
     assert engine.labels == {}
@@ -358,6 +370,7 @@ guardrails:
         "charlie",
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
 
 
@@ -840,9 +853,10 @@ def test_build_from_programmatic_spec(
     )
     assert engine.ask_timeout == 45
     assert engine.policies[0].spec.name == "taint_web"
-    assert [p.spec.name for p in engine.policies[-2:]] == [
+    assert [p.spec.name for p in engine.policies[-4:]] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
     assert engine.labels == {"integrity": "1"}
 
@@ -885,6 +899,7 @@ def test_default_policies_appended_after_agent_policies(
         "admin_policy",
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
 
 
@@ -910,9 +925,10 @@ def test_default_policies_alone_builds_live_engine(
         default_policies=[admin_policy],
     )
     assert engine.policies[0].spec.name == "admin_audit"
-    assert [p.spec.name for p in engine.policies[-2:]] == [
+    assert [p.spec.name for p in engine.policies[-4:]] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        *_DEFAULT_MANAGED_POLICIES,
     ]
 
 
@@ -937,8 +953,7 @@ def test_empty_default_policies_preserves_existing_behaviour(
         conversation_store=conversation_store,
         default_policies=[],
     )
-    # Only the two hardcoded approval guards.
-    guards = ["__ask_on_add_policy", "__ask_on_scheduled_task_change"]
+    guards = ["__ask_on_add_policy", "__ask_on_scheduled_task_change", *_DEFAULT_MANAGED_POLICIES]
     assert [p.spec.name for p in engine_none.policies] == guards
     assert [p.spec.name for p in engine_empty.policies] == guards
 

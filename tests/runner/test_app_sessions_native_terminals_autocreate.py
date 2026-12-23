@@ -1070,6 +1070,10 @@ async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
 ) -> None:
     captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
 
+    captured["registry"].set_harness_controls(
+        _PI_SESSION_ID, True, record_guidance="Record worker evidence."
+    )
+
     async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
         return _PiNativeLaunchConfig(
             workspace=tmp_path,
@@ -1095,7 +1099,9 @@ async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
     path = spec.env["OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS"]
     assert bool(path) is use_extension
     if use_extension:
-        assert "Authored role" in Path(path).read_text()
+        delivered = Path(path).read_text()
+        assert "Authored role" in delivered
+        assert delivered.count("Record worker evidence.") == 1
         assert "--append-system-prompt" not in spec.args
     assert "--no-context-files" in spec.args
 
@@ -2107,7 +2113,10 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         assert response.status_code == 201, response.text
 
     async def init_joined_by(
-        joined_instructions: str | None, *, mismatched_field: str | None = None
+        joined_instructions: str | None,
+        *,
+        mismatched_field: str | None = None,
+        managed_first: bool = False,
     ) -> None:
         # The first init saves its text and then waits in spec resolution, while a
         # second init for the same session joins it instead of starting its own.
@@ -2116,11 +2125,14 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         init_paused.clear()
         calls_before = resolver_calls
         compositions_before = len(composed)
-        first = asyncio.create_task(
-            client.post("/v1/sessions", json=_init_body(session_id, agent_id, text))
-        )
+        initial = _init_body(session_id, agent_id, text)
+        initial["session_init"]["harness_controls"] = managed_first
+        first = asyncio.create_task(client.post("/v1/sessions", json=initial))
         await init_paused.wait()
         joined_body = _init_body(session_id, agent_id, joined_instructions)
+        joined_body["session_init"].update(
+            harness_controls=not managed_first, session_skills=["joined"]
+        )
         if mismatched_field is not None:
             joined_body["session_init"][mismatched_field] = "a" * 32
         joined = asyncio.create_task(client.post("/v1/sessions", json=joined_body))
@@ -2137,6 +2149,15 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
             assert len(composed) - compositions_before == 1
             assert composed[-1] == f"{plain}\n\n{text}"
         assert resolver_calls - calls_before == 1, "the second init did not join the first"
+        from omnigent.runner.session_instructions import latest_session_skills
+
+        # A join cannot change the policy of an existing launch.
+        registry = app.state.session_resource_registry
+        assert ("project-records" in latest_session_skills(session_id)) == managed_first
+        assert registry.harness_controls_apply(session_id) == managed_first
+        assert bool(registry.record_guidance(session_id)) == managed_first
+        if not fail_init and not mismatched_field:
+            assert "joined" in latest_session_skills(session_id)
 
     async def relaunch() -> str:
         # The fake launch registers no terminal, so this call launches again, as when
@@ -2161,6 +2182,17 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
             assert await relaunch() == plain
             await init(text)
             assert latest_instructions == {session_id: text}
+            from omnigent.runner.session_instructions import latest_session_skills
+
+            managed = _init_body(session_id, agent_id, text)
+            managed["session_init"].update(harness_controls=True, session_skills=["provider"])
+            assert (await client.post("/v1/sessions", json=managed)).is_success
+            assert "project-records" in latest_session_skills(session_id)
+            managed.pop("session_init")
+            legacy = await client.post("/v1/sessions", json=managed)
+            assert legacy.is_success, legacy.text
+            assert latest_session_skills(session_id) == {"provider"}
+            await init_joined_by(None, managed_first=True)
             await init_joined_by("")
             assert latest_instructions == {session_id: ""}
             assert await relaunch() == plain
@@ -2678,7 +2710,9 @@ def test_agent_os_env_from_spec_unwraps_resolved_and_handles_none() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
 async def test_auto_create_claude_terminal_passes_startup_instructions(
+    managed: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2750,12 +2784,34 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
         lambda _sid, _evt: None,
         server_client=fake_client,
         agent_spec=agent_spec,
+        session_init=RunnerSessionInitEnvelope.model_validate(
+            {
+                "session_id": session_id,
+                "agent_id": "agent_test",
+                "protocol_version": 2,
+                "server_version": "0.6.0.dev0",
+                "harness_controls": True,
+                "snapshot": {
+                    "created_at": 10,
+                    "updated_at": 11,
+                    "workspace": str(tmp_path),
+                    "labels": {},
+                },
+            }
+        )
+        if managed
+        else None,
     )
 
     args = captured["spec"].args
-    assert _fresh_claude_startup_prompt(args) == (
-        f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-    )
+    startup = _fresh_claude_startup_prompt(args)
+    base = f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    if managed:
+        assert startup.startswith(base)
+        assert startup.count("project_history=true") == 1
+        assert startup.count("알아야 할 것") == 1
+    else:
+        assert startup == base
 
 
 @pytest.mark.asyncio
@@ -3894,8 +3950,10 @@ async def test_auto_create_cursor_terminal_wires_yolo_auto_accept(
     ],
 )
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
 async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_on_resume(
     snapshot_external_id: str | None,
+    managed: bool,
     fork_carry_history: bool,
     resume_transcript_available: bool,
     initial_prompt_recorded: bool,
@@ -4029,9 +4087,20 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
                 metadata={"terminal_name": "claude", "session_key": "main", "running": True},
             )
 
+    from unittest.mock import AsyncMock
+
+    from omnigent.native import context_upkeep
+    from omnigent.runtime.prompt import COORDINATOR_REPORT
+
+    registry = _FakeResourceRegistry()
+    sid = "5cdbea97a2fb0c659bc09605401e2bb2"
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    registry.set_harness_controls(sid, managed)
+    restored = AsyncMock()
+    monkeypatch.setattr(context_upkeep, "write_context_state", restored)
     await _auto_create_claude_terminal(
-        "5cdbea97a2fb0c659bc09605401e2bb2",
-        _FakeResourceRegistry(),
+        sid,
+        registry,
         lambda _sid, _evt: None,
         server_client=_ResumeSnapshotServerClient(  # type: ignore[arg-type]
             "/v1/sessions/5cdbea97a2fb0c659bc09605401e2bb2",
@@ -4082,12 +4151,17 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     assert ("--resume" in launched_args) is resumed
     bridge_dir = Path(launched_args[launched_args.index("--settings") + 1]).parent
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert bool(context_upkeep.read_compact_window(bridge_dir)) == managed
+    assert restored.await_count == int(resumed and managed)
+    expected = WORKSPACE_IMAGE_INSTRUCTION
+    if managed:
+        expected += "\n\n" + COORDINATOR_REPORT
     if resumed:
         assert "--append-system-prompt" not in launched_args
         assert "--append-system-prompt-file" not in launched_args
-        assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
+        assert startup_context.read_text(encoding="utf-8") == expected
     else:
-        assert _fresh_claude_startup_prompt(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
+        assert _fresh_claude_startup_prompt(launched_args) == expected
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")

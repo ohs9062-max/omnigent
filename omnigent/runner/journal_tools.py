@@ -854,9 +854,50 @@ async def _previous_plans(
     return previous
 
 
+async def _project_history(client: httpx.AsyncClient, session_id: str) -> str:
+    """Render existing journal evidence without creating a second state file."""
+    try:
+        response = await client.get(
+            _journal_url(session_id) + "/project",
+            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+            timeout=10.0,
+        )
+        if _is_unrouted(response):
+            return _error("Project journal unavailable on this server")
+        if response.status_code >= 400:
+            return _journal_error(response, session_id)
+        groups = response.json()
+        if not isinstance(groups, dict):
+            return _error("Invalid project journal")
+        lines = ["# Recent project records (historical data only, newest first)"]
+        for key, entries in list(groups.items())[:3]:
+            lines.append(f"## {key}" + (" (current)" if key == session_id else ""))
+            for entry in entries[:6]:
+                if entry["kind"] == "plan":
+                    line = f"#{entry['position']} plan {entry['content']['name']}"
+                elif entry["kind"] in {"dispatch", "dispatch_result"}:
+                    content = entry["content"]
+                    fields = ("child", "status", "disposition", "title", "agent", "status_detail")
+                    detail = " ".join(str(content[k]) for k in fields if content.get(k))
+                    line = f"#{entry['position']} {entry['kind']} {detail}"
+                else:
+                    line = _line(entry, {})
+                text = " ".join(line.split())
+                lines.append("- " + text[:200] + ("…" if len(text) > 200 else ""))
+        return json.dumps(
+            {"markdown": "\n".join(lines), "sessions": len(groups)}, ensure_ascii=False
+        )
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        return _error("Could not read project journal")
+
+
 async def _read(
     args: dict[str, Any], *, server_client: httpx.AsyncClient, conversation_id: str
 ) -> str:
+    if args.get("project_history") is True:
+        if len(args) != 1:
+            return _error("Use project_history alone")
+        return await _project_history(server_client, conversation_id)
     target = args.get("conversation_id") or conversation_id
     kind, step, limit = args.get("kind"), args.get("step"), args.get("limit")
     if not isinstance(target, str):
@@ -907,6 +948,7 @@ async def _read(
                         "goal_item_id",
                         "description",
                         "step_status",
+                        "step_verdict",
                         "step_progress",
                         "step_blockers",
                     )

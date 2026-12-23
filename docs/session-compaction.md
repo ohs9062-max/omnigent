@@ -32,6 +32,10 @@ snapshot storage omitted — in messages and in function tool results alike — 
 text placeholders, so the provider never receives the storage marker as an image
 URL.
 
+When rebuilding native work state from the journal, a matching recorded
+verdict is shown next to the step status. A completed step may have been
+waived. Missing verdicts stay unspecified and restoration does not approve work.
+
 ## Importing Claude Code transcripts
 
 `load_claude_session` (`omnigent/session_import/local.py`) mirrors the agent's
@@ -100,3 +104,9 @@ A thread Codex archived (`threads.archived`, or a rollout under
 `archived_sessions/`) imports as an archived session, archived at the import
 time. Importing a thread again without `force` leaves the existing copy and its
 archive state unchanged.
+
+### Managed terminal recreation
+
+A new server sends an explicit controls decision even for opted-out workers. An absent decision is reserved for legacy servers, which retain their historical worker defaults. A runner retains the accepted management role after the launch envelope expires. A recreated Claude or Codex terminal uses that role for context upkeep, preserving explicit window settings and the worker token controls switch. A resumed coordinator can restore journal context through the existing resume path. A worker never receives the coordinator's project history through this fallback. Session cleanup and a fresh initialization without management clear the retained role.
+
+On bridge reuse, both runners retire the previous launch's unconsumed state and generation token under the state lock. The first state request allocates a token even if automatic compaction is disabled. Before publishing the result of a server read, the writer checks that token under the same lock. A late read from an earlier launch cannot replace a newer resume block. The token contains no journal data. The generation check covers reads already started when the bridge is reset, not a stale process making its first request after reset.

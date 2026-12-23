@@ -64,13 +64,24 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime import session_stream
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    authentication_requires_identity,
+    local_single_user_enabled,
+)
 from omnigent.server.journal_markers import (
     record_journal_checkpoint,
     record_plan_marker,
     record_status_marker,
 )
-from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level_sync
+from omnigent.server.routes._auth_helpers import (
+    get_user_id,
+    is_session_owner,
+    require_access_and_level_sync,
+)
 from omnigent.server.routes._errors import session_not_found
 from omnigent.server.routes.workflow_permissions import readable_workflow
 from omnigent.server.schemas import (
@@ -91,6 +102,8 @@ from omnigent.server.workflows import require_workflows
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.permission_store import PermissionStore
@@ -442,6 +455,14 @@ def _entries_to_responses(
                     response.content["step_status"] = {
                         step: entry.content.get("status") for step, entry in statuses.items()
                     }
+                    # A recorded verdict describes the journal, not a fresh stop-gate check.
+                    verdicts = {
+                        step: entry.content["verdict"]
+                        for step, entry in statuses.items()
+                        if entry.content.get("verdict")
+                    }
+                    if verdicts:
+                        response.content["step_verdict"] = verdicts
                     progress = {
                         step: detail if len(detail) <= BLOCKER_INLINE_MAX_CHARS else None
                         for step, entry in statuses.items()
@@ -600,6 +621,67 @@ def create_session_journal_router(
                     "Only the session's bound runner writes its journal", code=ErrorCode.FORBIDDEN
                 )
         return session
+
+    @router.get("/sessions/{session_id}/journal/project")
+    async def project_journal(
+        request: Request, session_id: str
+    ) -> dict[str, list[SessionJournalEntry]]:
+        """Return a small local handoff, never a caller-supplied project or path."""
+        user_id = get_user_id(request, auth_provider)
+        source = await _agent_session(request, session_id)
+
+        def eligible(conv: Conversation) -> bool:
+            return bool(
+                conv.kind == "default"
+                and not conv.archived
+                and not conv.parent_conversation_id
+                and not conv.side_chat_parent_id
+                and conv.root_conversation_id == conv.id
+                and PROJECT_IDENTITY_LABEL_KEY not in conv.labels
+                and conv.labels.get(PROJECT_LABEL_KEY) == source.labels.get(PROJECT_LABEL_KEY)
+                and CREATED_BY_SESSION_LABEL_KEY not in conv.labels
+                and SCHEDULED_TASK_RUN_LABEL_KEY not in conv.labels
+                and harness_controls_apply(conv.labels)
+                and is_session_owner(
+                    user_id, conv, auth_provider=auth_provider, permission_store=permission_store
+                )
+            )
+
+        def read() -> dict[str, list[SessionJournalEntry]]:
+            # An editable shared session must never relay private sibling journals.
+            if (
+                authentication_requires_identity(auth_provider)
+                or (auth_provider is None and not local_single_user_enabled())
+                or user_id not in (None, RESERVED_USER_LOCAL)
+                or not eligible(source)
+            ):
+                raise OmnigentError(
+                    "Project journal requires a local managed root", code=ErrorCode.FORBIDDEN
+                )
+            if not source.host_id or not source.workspace:
+                raise OmnigentError("Missing project binding", code=ErrorCode.INVALID_INPUT)
+            store = _store()
+            result: dict[str, list[SessionJournalEntry]] = {}
+            ids = store.project_candidates(
+                host_id=source.host_id, workspace=source.workspace, project_id=source.project_id
+            )
+            for candidate in ids:
+                conv = conversation_store.get_conversation(candidate)
+                if (
+                    not conv
+                    or (conv.host_id, conv.workspace, conv.project_id)
+                    != (source.host_id, source.workspace, source.project_id)
+                    or not eligible(conv)
+                ):
+                    continue
+                entries = store.project_handoff(conv.id)
+                if entries:
+                    result[conv.id] = [entry_to_response(entry) for entry in entries]
+                if len(result) == 3:
+                    break
+            return result
+
+        return await asyncio.to_thread(read)
 
     async def _append(
         session: Conversation,

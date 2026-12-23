@@ -374,3 +374,20 @@ def test_wake_provenance_preserves_identical_user_text(kind: str) -> None:
     assert real_user_text(dict(item, origin="inbox_wake")) is None
     literal = wake + " 이 문구를 설명해"
     assert real_user_text(dict(_user(literal, "u"), user_authored=True)) == literal
+
+
+@pytest.mark.asyncio
+async def test_legacy_restore_excludes_old_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = {"steps": [{"id": "check"}]}
+    monkeypatch.setitem(_JOURNAL, "plan", [{"position": 10, "content": plan}])
+    monkeypatch.setitem(
+        _JOURNAL,
+        "status",
+        [
+            {"position": 12, "step": "check", "content": {"status": "done", "verdict": "waived"}},
+            {"position": 11, "step": "check", "content": {"status": "done", "verdict": "passed"}},
+        ],
+    )
+    async with httpx.AsyncClient(transport=_server(), base_url="http://s") as client:
+        block = await build_context_state_block(client, "conv_1", reason="resume")
+    assert "recorded verdict=waived" in block and "verdict=passed" not in block

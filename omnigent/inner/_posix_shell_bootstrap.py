@@ -271,6 +271,15 @@ def _run(control: socket.socket) -> None:
     separate = config.get("separate_group")
     if type(separate) is not bool or (separate and not _CAN_PIN_COMMAND):
         raise ValueError("Invalid command group configuration")
+    if separate and config.get("adopt_orphans") is True and sys.platform == "linux":
+        # Scope orphan adoption to this disposable launcher. Detached grandchildren
+        # stay observable until the owner acknowledges the result, even after setsid.
+        try:
+            import ctypes
+
+            ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+        except (ImportError, AttributeError, OSError):
+            pass  # Process-group tracking remains available.
     command, encoding = _prepare_command(
         control, token, argv, cwd, env, separate, config.get("relay")
     )

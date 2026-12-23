@@ -90,6 +90,13 @@ class SysJournalReadTool(Tool):
             self.name(),
             self.description(),
             {
+                "project_history": {
+                    "type": "boolean",
+                    "description": (
+                        "Use alone for Markdown of recent local managed root journals "
+                        "in this exact project directory."
+                    ),
+                },
                 "conversation_id": {
                     "type": "string",
                     "description": "The session to read. Omit it to read your own journal.",
@@ -311,7 +318,7 @@ class SysJournalWriteStatusTool(Tool):
                 "verifier": {
                     "type": "string",
                     "description": (
-                        "The sub-agent that did the check, by session ID or exact title; "
+                        "The sub-agent that did the check, by session ID or unique exact title; "
                         "required for 'passed'. Start it after the work it checks is done."
                     ),
                 },

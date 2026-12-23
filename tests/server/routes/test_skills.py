@@ -540,6 +540,7 @@ async def test_a_session_s_offered_skills_go_only_to_a_host_whose_runners_keep_t
     skills_app, monkeypatch: pytest.MonkeyPatch, host_keeps_session_skills: bool
 ) -> None:
     app, _, conn, conv, _, _ = skills_app
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
     # An older host's runner never kept the skill, so it couldn't load it.
     conn.hello.capabilities = [CAP_SESSION_SKILLS] if host_keeps_session_skills else []
     monkeypatch.setattr(session_instructions, "_providers", [_OffersSetupProject(conv.id)])
@@ -555,7 +556,9 @@ async def test_a_session_s_offered_skills_go_only_to_a_host_whose_runners_keep_t
             (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
         )
         assert isinstance(frame, HostSkillsFrame)
-        assert frame.session_skills == (["setup-project"] if host_keeps_session_skills else [])
+        assert frame.session_skills == (
+            ["project-records", "setup-project"] if host_keeps_session_skills else []
+        )
         conn.pending_skills[frame.request_id].set_result(
             HostSkillsResultFrame(frame.request_id, "ok", session_id=conv.id)
         )

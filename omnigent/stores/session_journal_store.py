@@ -33,12 +33,17 @@ from sqlalchemy.orm import Session
 from omnigent.db import compression
 from omnigent.db.db_models import (
     MAX_STORED_VALUE_BYTES,
+    SqlConversation,
     SqlConversationMetadata,
     SqlSessionJournalEntry,
     SqlSessionJournalHead,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import decode_journal_entry_kind, encode_journal_entry_kind
+from omnigent.db.enum_codecs import (
+    decode_journal_entry_kind,
+    encode_conversation_kind,
+    encode_journal_entry_kind,
+)
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
     get_or_create_engine,
@@ -293,7 +298,13 @@ class SessionJournalStore:
 
     @staticmethod
     def _newest_kind_row(
-        session: Session, conversation_id: str, kind: int, *, before_position: int | None = None
+        session: Session,
+        conversation_id: str,
+        kind: int,
+        *,
+        before_position: int | None = None,
+        after_position: int | None = None,
+        steps: set[str] | None = None,
     ) -> SqlSessionJournalEntry | None:
         statement = (
             select(SqlSessionJournalEntry)
@@ -307,6 +318,10 @@ class SessionJournalStore:
         )
         if before_position is not None:
             statement = statement.where(SqlSessionJournalEntry.position < before_position)
+        if after_position is not None:
+            statement = statement.where(SqlSessionJournalEntry.position > after_position)
+        if steps is not None:
+            statement = statement.where(SqlSessionJournalEntry.step.in_(steps))
         return session.execute(
             _using(statement, "ix_session_journal_entries_kind")
         ).scalar_one_or_none()
@@ -828,6 +843,126 @@ class SessionJournalStore:
         if position is None:
             raise StaleCursorError(entry_id)
         return position
+
+    def project_candidates(
+        self, *, host_id: str, workspace: str, project_id: str | None
+    ) -> list[str]:
+        """Find recent root journals by their last entry, before access checks.
+
+        Use one indexed position per journal. No entry content leaves the store
+        until the caller has checked the session's visibility and current scope.
+        """
+        meta, head, entry = SqlConversationMetadata, SqlSessionJournalHead, SqlSessionJournalEntry
+        scope = current_workspace_id()
+        query = (
+            select(meta.id)
+            .join(
+                SqlConversation,
+                (SqlConversation.workspace_id == scope) & (SqlConversation.id == meta.id),
+            )
+            .join(head, (head.workspace_id == scope) & (head.conversation_id == meta.id))
+            .join(
+                entry,
+                (entry.workspace_id == scope)
+                & (entry.conversation_id == meta.id)
+                & (entry.position == head.next_position - 1),
+            )
+            .where(
+                meta.workspace_id == scope,
+                SqlConversation.parent_conversation_id.is_(None),
+                SqlConversation.root_conversation_id == meta.id,
+                meta.host_id == host_id,
+                meta.workspace == workspace,
+                meta.project_id == project_id,
+                meta.kind == encode_conversation_kind("default"),
+                meta.side_chat_parent_id.is_(None),
+            )
+            .order_by(entry.created_at.desc(), meta.id.desc())
+            .limit(8)
+        )
+        with self._session("project_candidates") as session:
+            return list(session.scalars(query))
+
+    def project_handoff(self, conversation_id: str) -> list[JournalEntry]:
+        """Keep up to six entries from the newest run, even after a burst of worker events."""
+        page = self.list_entries(conversation_id, order="desc", limit=6)
+        entries = list(page.entries)
+        kinds = {e.kind for e in entries}
+        missing = ("plan", "status", "note", "dispatch_result")
+        plan = next((e for e in entries if e.kind in {"plan", "plan_status"}), None)
+        active = (
+            {step["id"] for step in plan.content["steps"]}
+            if plan and plan.kind == "plan"
+            else None
+        )
+
+        def has_status() -> bool:
+            return any(
+                e.kind == "status" and (active is None or e.step in active) for e in entries
+            )
+
+        if (
+            page.has_more
+            and "plan_status" not in kinds
+            and (not kinds.issuperset(missing) or not has_status())
+        ):
+            # Pin every fallback to this page and run, even if a new plan arrives.
+            before = entries[-1].position
+            with self._session("read_project_handoff") as session:
+                boundary = self._newest_kind_row(
+                    session, conversation_id, _PLAN_STATUS_KIND, before_position=before
+                )
+                after = boundary.position if boundary else None
+                extra = []
+                for kind in ("plan", "note", "dispatch_result"):
+                    if kind in kinds:
+                        continue
+                    row = self._newest_kind_row(
+                        session,
+                        conversation_id,
+                        encode_journal_entry_kind(kind),
+                        before_position=before,
+                        after_position=after,
+                    )
+                    if row is not None:
+                        extra.append(row)
+                # A removed step's newer status must never displace the newest
+                # status of a step still in the plan.
+                if extra and extra[0].kind == _PLAN_KIND:
+                    (plan,) = self._entries([extra.pop(0)])
+                    entries.append(plan)
+                    active = {step["id"] for step in plan.content["steps"]}
+                if not has_status():
+                    row = self._newest_kind_row(
+                        session,
+                        conversation_id,
+                        _STATUS_KIND,
+                        before_position=before,
+                        after_position=after,
+                        steps=active,
+                    )
+                    if row is not None:
+                        extra.append(row)
+                entries.extend(self._entries(extra))
+        primary: list[JournalEntry] = []
+        other: list[JournalEntry] = []
+        seen: set[str] = set()
+        steps: set[str | None] = set()
+        for entry in entries:
+            if entry.kind == "plan_status":
+                break
+            if entry.kind == "plan" and entry.kind in seen:
+                continue
+            if entry.kind == "status":
+                if entry.step in steps or (active is not None and entry.step not in active):
+                    continue
+                steps.add(entry.step)
+            if entry.kind in missing and entry.kind not in seen:
+                primary.append(entry)
+                seen.add(entry.kind)
+            else:
+                other.append(entry)
+        return sorted((primary + other)[:6], key=lambda e: e.position, reverse=True)
 
     def list_entries(
         self,

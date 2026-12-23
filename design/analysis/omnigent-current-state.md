@@ -322,3 +322,23 @@ W11 최신 note 686자 때문에 일반 압축·재개 시 뒤의 완료 상태 
 - 모의 진행 단서 3건을 DB에 주입하고 실제 에이전트가 도구로 조회했다. Codex Astra는 한 번 조회 후 명시 계획 없음, V37 미실측, 보류 K-42, 다음 R16을 미검증 단서로 올바르게 구분했다. 신규 16152, 캐시 읽기 31375, 출력 198, 합계 47725. Claude Sonnet 첫 실행은 스키마 탐색 없이 빈 인자로 호출하여 실패했다. 관리 루트에 지연 도구 인자 형식을 먼저 확인하도록 안내한 b3c77f379755에서 ToolSearch 1회, 실제 kind=plan limit=1 조회 1회와 같은 판정 확인. 저널 항목 생성 없음. 실패 97722 → 성공 145865(입력 6, 캐시 읽기 116874, 생성 28473, 출력 512)로 동질 비교 불가. reg64 224 통과, 4 제외.
 - 배포 판정 보류. D59 원문 복사, W11 형식·비용, TH 대비 동일 품질 전체 구독 비용, 최종 후보의 네 조합 전체 검증은 미충족 또는 미확인이다. 격리 개발 설치와 운영 배포를 구분한다.
 - 최종 격리 wheel b3c77f379755a8657445(sha256 앞 20자)와 소스 변경 25개 파일의 해시 일치. 실제 시험 세션 세 건을 공급자 추가 호출 없이 재생하여 압축·재개에서 원문과 미검증 표시 유지, 진행 단서만으로 롤오버 불가 확인. reg65 Codex 콜드 재개와 Claude 시작 인자 84 통과. pre64 변경 파일 검사와 git diff --check 통과. 수치별 범위가 달라 합산하지 않는다. 운영 기준 커밋으로 승격하지 않았다.
+
+## 2026-12-23 프로젝트 기록 조사
+
+- TH는 config.py의 operating_policy_file과 사용자 config.toml에서 운영 문서를 연결한다. skills/loader.py는 상위 경로와 전역 스킬을 이름별로 정리한다. doc_triggers.py는 current_status와 문서 지도를 찾고 worker_context.py는 과제를 인계한다. step_records.py와 state_recall.py는 단계와 최근 실패를 다룬다. deployment.py의 PATH Shim과 전역 Hook은 가져오지 않았다. 설치 설정에서 TH 표식은 확인하지 못했고 TH를 실행하지 않았다.
+- O의 harness_controls 기본값과 세션·루트 제외 조건은 feature_flags.py와 policies/builtins/harness_controls.py, runtime/policies/builder.py에서 결정한다. 세션·spec·관리자 정책 합성과 프로젝트 AGENTS.md 열람은 별개다. session_provenance.py가 관리 여부를 전달하고 native hook.py와 routes_hooks.py가 이벤트를 처리한다. 두 프로젝트에 omnigent.required_docs 라벨이 없어 문서 지도 자체로는 열람 검사가 발동하지 않았다. Codex 브리지에 Hook 설정과 상태 파일이 있었지만 모든 이벤트의 성공을 뜻하지 않는다.
+- 운영 DB와 네이티브 실행 기록을 세션별로 대조했다. 프로젝트 A와 B의 대표 루트는 각각 계획 3, 상태 16, 메모 10건이었다. 나머지 두 루트 중 하나는 메모 1건, 다른 하나는 계획 1, 상태 2, 메모 2건이었다. 네 루트 모두 project_id가 비었고 Codex 입력에 코디네이터 지시와 workflow, 프로젝트 AGENTS.md가 있었다. 프로젝트 B의 Codex 자식 표본 9개는 workflow와 AGENTS.md가 있었으나 개발자 입력의 저널 작성 지시와 DB 기록은 모두 0건이었다.
+- Claude 외부 세션 ID로 연결한 프로젝트 A 7개와 프로젝트 B 10개 모두 응답·도구 기록에 current_status.md가 등장했다. sys_journal_write 문자열은 각각 0개와 1개에서 확인했다. 문자열로 파일 갱신이나 Claude 전체 입력을 판정할 수 없다. 프로젝트 A의 기준.md·결정_근거.md와 프로젝트 B의 ROADMAP.md·.claude/current_status.md는 각 프로젝트 규칙을 유지한다.
+- 기존 코디네이터 지시만으로는 워커 기록과 신규 루트 인계를 보장하지 못한다. Stop 검사는 이미 존재하는 계획을 평가한다. 개발본 조회를 읽기 전용 운영 자료에 재생한 후보는 프로젝트 A 3개, 프로젝트 B 5개로 교집합이 없었다. HTTP 경계는 격리 DB로 검사했다. 변경 후 실모델 준수율과 운영 배포는 미확인이다.
+
+### 관리 기록·러너 바인딩 표본 (2026-12-23 KST)
+
+로컬 운영 DB를 읽기 전용으로 열고 루트의 정확한 작업 경로를 기준으로 자식까지 집계했다. 프로젝트 A는 루트 15개 중 3개, 프로젝트 B는 16개 중 5개에 저널이 있었다. 워커는 각각 3개·16개 모두 자체 저널이 없었다. 부모의 dispatch_result와 워커 자체 기록은 구분했다. 과거 세션과 단순 작업을 포함하므로 미이행률로 해석하지 않는다.
+
+두 프로젝트의 워커 19개 모두 루트와 러너가 같고 개별 workspace·host가 비어 있었다. 남아 있는 프로젝트 B 워커 Codex 원본 10개는 모두 루트 cwd와 프로젝트 AGENTS 입력을 보였다. 워커 10개 모두 developer 입력에서 workflow·save-workflow를 확인했고 project-records·sys_journal_write_note는 관찰되지 않았다. 확인 가능한 루트 7개 중 4개에서 저널 작성 지시가 보였다. 설치본에서 새 정책의 실제 이행은 미확인이다.
+
+TH의 scripts/install-journal-rule.sh와 scripts/journal-hook.sh는 전역 설정에 시작 Hook을 연결하고 워커는 제외하며 current_status.md를 읽는다. shim/codex는 별도 실행 경로를 둔다. O에서는 관리 세션의 역할별 시작 지시, 저널의 선택 복원, 기존 Hook의 요청 평가를 사용한다. TH는 실행하지 않았다. 근거는 로컬 검증 폴더의 audit.log, worker-paths.log, replay-final.log 및 tests/e2e/test_native_policy_allow_cache_e2e.py.
+
+개발 코드에서 관리 기능을 켜고 위 두 프로젝트의 DB 메타데이터를 읽기 전용으로 재생했다. 서버 초기화 응답 → 러너 파싱 → 역할별 지침·스킬 선택 → 초기화 응답 만료 뒤 재선택을 비교했다. 프로젝트 A 18개와 프로젝트 B 32개 모두 경로, 관리 여부, 역할, 저널 지침, project-records 제공 및 대화형 보고 지침이 일치했다. 기본 journal 사용 사양으로 검증했다. 과거 모델에 소급 적용되거나 새 모델이 지시를 이행했다는 의미는 아니다. 재생 근거는 로컬 검증 폴더/launch-replay.log에 있다.
+
+같은 표본의 시작 문구를 합성해 최초·재실행 간 일치 및 보고·기록 지침 1회 포함과 번들 스킬 1개를 확인했다. 메모리 복사본에서 루트 관리 제외, 자동화, 저널 비활성을 각각 설정한 대조군도 확인했다. 자동화에는 사용자 보고 지침이 빠지고, 저널을 끄면 기록 지침과 관리 기록 스킬이 빠졌다. 두 프로젝트의 실험 하위 디렉터리에서는 각 루트와 같은 5개 입력으로 Bash·exec_command 정책을 평가했다. 네 경로 모두 허용 1, 승인 요청 3, 거부 1로 일치했다. 명령 자체는 실행하지 않았다. 근거는 로컬 검증 폴더의 startup-replay.log, exclusions-fixed.log, nested-probe.log에 있다.

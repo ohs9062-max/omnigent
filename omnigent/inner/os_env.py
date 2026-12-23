@@ -1338,6 +1338,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     _owns_copy_on_write: bool = False
     _relaunch_when_stale: bool = False
     _disposable_shell: bool = False
+    _track_background: bool | None = None
     _background: dict[int, float] = field(default_factory=dict)
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
@@ -1460,7 +1461,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
         ):
             if max_output is not None and (not isinstance(max_output, int) or max_output < 1):
                 return {"error": "max_output must be >= 1"}
-            standalone = StandaloneShellRequest()
+            standalone = StandaloneShellRequest(track_background=self._track_background)
             try:
                 return await run_shell_worker(
                     standalone,
@@ -1568,6 +1569,7 @@ def create_os_environment(
     relaunch_when_stale: bool = False,
     model_access: ClaudeModelAccess | None = None,
     disposable_shell: bool = False,
+    track_background: bool | None = None,
 ) -> OSEnvironment | None:
     """Instantiate the configured OS environment.
 
@@ -1575,6 +1577,8 @@ def create_os_environment(
         fresh launch would have different mounts or inherited environment
         values. Credential-proxy helpers relaunch for every request to resolve
         their sources again. A relaunch discards the helper's scratch dir.
+    :param track_background: Per-session decision for disposable shells. Only callers
+        without a registry fall back to the process stamp.
     :param disposable_shell: Avoid loading a file helper for supported per-call
         shells. Their brokers and scratch state remain owned by that call.
     """
@@ -1623,6 +1627,7 @@ def create_os_environment(
         _egress_allow_private_destinations=egress_allow_private,
         _relaunch_when_stale=relaunch_when_stale,
         _disposable_shell=disposable_shell,
+        _track_background=track_background,
     )
     if model_access is not None:
         environment.isolate_model_credentials(model_access)

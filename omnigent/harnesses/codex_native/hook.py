@@ -184,6 +184,8 @@ def _main_evaluate_policy(argv: list[str]) -> int:
 
     bridge_dir = Path(args.bridge_dir)
     if payload.get("hook_event_name") == "Stop":
+        if payload.get("is_interrupt") is True:
+            return 0
         return _main_stop_gate(bridge_dir)
     from omnigent.native import policy_allow_cache
 

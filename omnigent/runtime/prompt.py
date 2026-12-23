@@ -127,6 +127,17 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
 )
 
 
+COORDINATOR_REPORT = (
+    "When acting as coordinator reporting work to the user, unless they specify another format, "
+    "give a self-contained report in their language. Synthesize each task and delegated result, "
+    "what changed, verification with evidence, and remaining issues or decisions. "
+    "Show the purpose and visible absolute path or remote URI of each changed file and output. "
+    "Never invent paths or substitute links or a short summary for the report. "
+    "End with exactly three separate takeaway lines under 'What you need to know' "
+    "(Korean: '알아야 할 것'). Skip this format for internal handoffs, progress and simple Q&A."
+)
+
+
 def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
@@ -347,6 +358,89 @@ def instruction_delivery_for(harness: str | None) -> InstructionDelivery:
     """
     capabilities = harness_capabilities().get(canonicalize_harness(harness) or "")
     return capabilities.instruction_delivery if capabilities else InstructionDelivery.UNKNOWN
+
+
+def add_coordinator_report(
+    event: dict[str, Any], harness: str | None, *, journal_worker: bool | None = None
+) -> None:
+    """Add the report contract to a managed outbound event, leaving stored input intact."""
+    delivery = instruction_delivery_for(harness)
+    if (
+        delivery is InstructionDelivery.AGENT_STARTUP_ADDITIVE
+        or canonicalize_harness(harness) == "opencode-native"
+    ):
+        return  # Already in the session's startup instructions.
+    notes = [COORDINATOR_REPORT]
+    if journal_worker is not None:
+        notes.append(
+            "Follow local AGENTS.md. Record material results or blockers once with evidence via "
+            "sys_journal_write_note in your session. Return a reference to the parent."
+            if journal_worker
+            else "Follow local AGENTS.md. For long work use sys_journal_write_plan and "
+            "sys_journal_write_status with evidence. Resume from restored state, then "
+            "sys_journal_read for gaps. Keep project documents current."
+        )
+    if delivery is not InstructionDelivery.NOT_DELIVERED:
+        existing = event.get("instructions")
+        if not existing or isinstance(existing, str):
+            missing = [note for note in notes if not existing or note not in existing]
+            if missing:
+                event["instructions"] = append_framework_instructions(existing, missing)
+        return
+
+    # These adapters consume only the message. Preserve slash commands, tool
+    # results and media, and label the framework text separately from the request.
+    prefix = "[Omnigent] " + "\n\n".join(notes) + "\n\n"
+    content = event.get("content")
+    if (
+        isinstance(content, list)
+        and content
+        and isinstance(content[-1], dict)
+        and content[-1].get("role") == "user"
+    ):
+        latest = content[-1]
+        event["content"] = [
+            *content[:-1],
+            {**latest, "content": _with_report_prefix(latest.get("content"), prefix)},
+        ]
+    elif content is not None:
+        event["content"] = _with_report_prefix(content, prefix)
+
+
+def _with_report_prefix(content: Any, prefix: str) -> Any:
+    """Copy only the text being delivered, never earlier turns or attachments."""
+
+    def needs_prefix(text: str) -> bool:
+        # A path such as /repo/src/main.py is a request, not a slash command.
+        stripped = text.lstrip()
+        return bool(stripped) and not (
+            stripped.startswith(prefix) or re.match(r"/[^/\s]+(?:\s|$)", stripped)
+        )
+
+    if isinstance(content, str):
+        if needs_prefix(content):
+            return prefix + content
+    elif isinstance(content, list):
+        for index, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") not in ("text", "input_text"):
+                continue
+            text = part.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if needs_prefix(text):
+                return [
+                    *content[:index],
+                    {**part, "text": prefix + text},
+                    *content[index + 1 :],
+                ]
+            return content
+        if any(
+            isinstance(part, dict)
+            and part.get("type") in {"input_image", "input_file", "input_audio"}
+            for part in content
+        ):
+            return [*content, {"type": "input_text", "text": prefix}]
+    return content
 
 
 def compose_delivered_instructions(

@@ -601,11 +601,33 @@ def _end_background(identities: dict[int, float]) -> list[int]:
     """SIGTERM then SIGKILL the still-matching processes; return the pids that were alive."""
     from omnigent.inner import _proc
 
-    alive = {p: t for p, t in identities.items() if _proc.process_create_time(p) == t}
+    alive = _proc.live_owned_tree(identities)
     _proc._signal_identities(alive, force=False)
-    time.sleep(0.5 if alive else 0)
+    if alive:
+        time.sleep(0.5)
+        # A still-live owner can spawn more work while handling SIGTERM.
+        alive.update(_proc.live_owned_tree(alive))
     _proc._signal_identities(alive, force=True)
     return sorted(alive)
+
+
+@dataclass(eq=False)
+class _BackgroundScope:
+    """One session lifetime, including shell results arriving after close."""
+
+    session_id: str
+    identities: dict[int, float] = field(default_factory=dict)
+    keep_at_close: bool = False
+
+
+async def _cleanup_background(session_id: str, identities: dict[int, float]) -> None:
+    ended = await run_sync_cleanup(
+        _end_background, identities, component="runner_background", session_id=session_id
+    )
+    _logger.info(
+        "session close ended background processes",
+        extra={"session_id": session_id, "background_pids": ended},
+    )
 
 
 class SessionResourceRegistry:
@@ -650,11 +672,11 @@ class SessionResourceRegistry:
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
         self._execution_sources: dict[str, str] = {}
-        self._harness_controls: set[str] = set()
+        self._harness_controls: dict[str, tuple[str | None, bool]] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         # Background processes (pid -> start stamp) a session's shell commands left alive,
         # ended only at session cleanup; sessions labelled keep_background are exempt.
-        self._background: dict[str, dict[int, float]] = {}
+        self._background: dict[str, _BackgroundScope] = {}
         self._keep_background: set[str] = set()
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
@@ -730,11 +752,24 @@ class SessionResourceRegistry:
         with self._lock:
             (self._keep_background.add if keep else self._keep_background.discard)(session_id)
 
-    def note_background(self, session_id: str, identities: dict[int, float]) -> None:
-        """Remember background processes a shell command left behind; never kills them."""
-        if identities:
-            with self._lock:
-                self._background.setdefault(session_id, {}).update(identities)
+    def background_scope(self, session_id: str) -> _BackgroundScope | None:
+        """Capture ownership before dispatch, even if the session later reopens."""
+        with self._lock:
+            if session_id not in self._harness_controls:
+                return None
+            return self._background.setdefault(session_id, _BackgroundScope(session_id))
+
+    async def note_background(self, scope: _BackgroundScope, identities: dict[int, float]) -> None:
+        """Register survivors or retire them if close already drained this lifetime."""
+        if not identities:
+            return
+        with self._lock:
+            if self._background.get(scope.session_id) is scope:
+                scope.identities.update(identities)
+                return
+            if scope.keep_at_close:
+                return
+        await _cleanup_background(scope.session_id, identities)
 
     def client_surface(self, session_id: str) -> str:
         """Return the session's creating interface, e.g. ``"web"``, or ``"unknown"``."""
@@ -753,13 +788,34 @@ class SessionResourceRegistry:
         with self._lock:
             return self._execution_sources.get(session_id, "unknown")
 
-    def set_harness_controls(self, session_id: str, applies: bool | None) -> None:
+    def set_harness_controls(
+        self,
+        session_id: str,
+        applies: bool | None,
+        *,
+        record_guidance: str | None = None,
+        worker: bool = False,
+    ) -> None:
         """Retain the server's harness-controls decision; only an explicit ``True`` applies."""
         with self._lock:
             if applies is True:
-                self._harness_controls.add(session_id)
+                self._harness_controls[session_id] = (record_guidance, worker)
             else:
-                self._harness_controls.discard(session_id)
+                self._harness_controls.pop(session_id, None)
+
+    def record_guidance(self, session_id: str) -> str | None:
+        """Retain only the role-specific text past init expiry, never the launch envelope."""
+        with self._lock:
+            entry = self._harness_controls.get(session_id)
+            return entry[0] if entry else None
+
+    def managed_role(self, session_id: str) -> Literal["worker", "root"] | None:
+        """Keep the last accepted launch role without retaining the full init snapshot."""
+        with self._lock:
+            entry = self._harness_controls.get(session_id)
+            if entry is None:
+                return None
+            return "worker" if entry[1] else "root"
 
     def harness_controls_apply(self, session_id: str) -> bool:
         """Whether the server stamped harness controls onto *session_id*."""
@@ -2897,13 +2953,13 @@ class SessionResourceRegistry:
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)
             self._execution_sources.pop(session_id, None)
-            self._harness_controls.discard(session_id)
+            self._harness_controls.pop(session_id, None)
             primary = self._primary_envs.pop(session_id, None)
             self._primary_env_specs.pop(session_id, None)
-            background = self._background.pop(session_id, {})
-            if session_id in self._keep_background:
-                self._keep_background.discard(session_id)
-                background = {}
+            background = self._background.pop(session_id, None)
+            if background is not None:
+                background.keep_at_close = session_id in self._keep_background
+            self._keep_background.discard(session_id)
             tool_lease = self._tool_envs.pop(session_id, None)
             # A leased environment is closed by its holder on release.
             tool_env = tool_lease.environment if tool_lease and not tool_lease.leased else None
@@ -2951,12 +3007,15 @@ class SessionResourceRegistry:
                     component,
                     session_id,
                 )
-        if background:
-            ended = await asyncio.to_thread(_end_background, background)
-            _logger.info(
-                "session close ended background processes",
-                extra={"session_id": session_id, "background_pids": ended},
-            )
+        if background and background.identities and not background.keep_at_close:
+            try:
+                await _cleanup_background(session_id, background.identities)
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+            except Exception:
+                _logger.exception(
+                    "Error cleaning up background processes for session=%s", session_id
+                )
         if skills_directory is not None:
             try:
                 await run_sync_cleanup(

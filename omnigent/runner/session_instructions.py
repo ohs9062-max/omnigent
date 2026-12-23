@@ -46,16 +46,22 @@ def remember_session_instructions(session_id: str, text: str | None) -> None:
     _latest[session_id] = text
 
 
-def remember_session_skills(session_id: str, names: list[str] | None) -> None:
-    """Save the framework skills the session's latest init envelope offers it.
+def remember_session_skills(
+    session_id: str, names: list[str] | None, *, harness_controls: bool | None = None
+) -> None:
+    """Keep provider offers on an omitted list, but recheck management on every init.
 
-    ``[]`` clears them. ``None`` means the envelope had no such field, and leaves
-    them as they are.
+    Live menus already include the server's current decision and replace the whole set.
     """
-    if names is None:
+    if names is None and harness_controls is None:
         return
-    if names:
-        _latest_skills[session_id] = frozenset(names)
+    offered = latest_session_skills(session_id) if names is None else frozenset(names)
+    if harness_controls is not None:
+        from omnigent.spec.skill_sources import managed_session_skills
+
+        offered = managed_session_skills(offered, enabled=harness_controls)
+    if offered:
+        _latest_skills[session_id] = offered
     else:
         _latest_skills.pop(session_id, None)
 

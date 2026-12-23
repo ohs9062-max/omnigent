@@ -349,3 +349,14 @@ def load_host_identity_if_present(
             return None
         return HostIdentity(host_id=host_id, name=host_section["name"])
     return None
+
+
+def workspace_host_matches(host_id: str | None) -> bool:
+    """Allow local file probes in single-user mode only for local or unbound sessions."""
+    if not host_id:
+        return True
+    try:
+        host = load_host_identity_if_present()
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return False
+    return host is not None and host.host_id == host_id

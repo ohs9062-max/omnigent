@@ -102,6 +102,7 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
         "session_instructions",
         "session_skills",
         "execution_source",
+        "harness_controls",
         "agent_revision",
     }
     original = json.dumps(payload)
