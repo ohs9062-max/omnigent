@@ -186,6 +186,72 @@ class SysSessionSendTool(Tool):
         return _build_sys_session_send_schema(self._sub_specs)
 
 
+class SysSessionSendManyTool(SysSessionSendTool):
+    """Explicit, bounded batches with the same child permissions as a single send."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_send_many"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Managed sessions only. Submit up to 8 independent sys_session_send requests "
+            "in order. Use distinct direct child session_ids, or named workers with unique "
+            "[work=key] or [verify=key] title prefixes. Do not mix modes. "
+            "First failure stops queued requests. Accepted children can run concurrently. "
+            "Inspect unconfirmed sends before retrying. Collect results via sys_read_inbox."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """Expose only the addressing modes granted by the parent."""
+        properties: dict[str, Any] = {
+            "session_id": {"type": "string"},
+            "args": {
+                "anyOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "properties": {
+                            "input": {"type": "string"},
+                            "purpose": {"type": "string"},
+                        },
+                        "required": ["input"],
+                        "additionalProperties": False,
+                    },
+                ]
+            },
+        }
+        if self._sub_specs:
+            properties["agent"] = {"type": "string", "enum": sorted(self._sub_specs)}
+            properties["title"] = {"type": "string"}
+            fields = properties["args"]["anyOf"][1]["properties"]
+            single = super().get_schema()["function"]["parameters"]["properties"]
+            for field in ("model", "reasoning_effort", "cost_budget"):
+                fields[field] = single["args"]["anyOf"][1]["properties"][field]
+        item = {
+            "type": "object",
+            "properties": properties,
+            "required": ["args"],
+            "additionalProperties": False,
+        }
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "requests": {"type": "array", "minItems": 1, "maxItems": 8, "items": item}
+                    },
+                    "required": ["requests"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
 def _spec_opts_into_harness_override(spec: Any) -> bool:
     """
     Return ``True`` if a sub-agent spec opts into the ``args.harness`` override.
@@ -255,6 +321,9 @@ def _build_sys_session_send_schema(
                 "description": (
                     "Named mode: optional task-based title for the "
                     "sub-agent session (e.g. 'auth' or 'payments'). "
+                    "For shared tasks prefix the title with '[work=key] ' or "
+                    "'[verify=key] ' for independent review. Reuse the same stable "
+                    "key (1-96 letters, digits, _./-) across the session tree. "
                     "Reusing the same (agent, title) pair continues "
                     "the existing session. When omitted, a structured "
                     "name (e.g. 'researcher-1') is auto-assigned. "

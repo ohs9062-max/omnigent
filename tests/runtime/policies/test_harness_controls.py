@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -443,7 +444,7 @@ def test_document_evidence_tracks_only_changed_ranges_and_paths() -> None:
         "session_state": state,
     }
     (update,) = harness_controls(event)["state_updates"]
-    assert update["value"] == hashlib.sha256(b"first").hexdigest()
+    assert update["value"]["digest"] == hashlib.sha256(b"first").hexdigest()
     state[update["key"]] = update["value"]
     assert not harness_controls(event).get("state_updates")
     event["data"] = {"result": "second"}
@@ -480,3 +481,105 @@ def test_multi_document_reads_need_evidence_for_each_file() -> None:
         result="==> a.md <==\nfirst\n\n==> b.md <==\nsecond\n",
     )
     assert _call(conv, "sys_journal_write_plan", {}, docs)["result"] == "ALLOW"
+
+
+@pytest.mark.parametrize("local", [False, True])
+async def test_document_version_survives_engine_rebuild(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    local: bool,
+) -> None:
+    import os
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "harness_controls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1" if local else "0")
+    doc = tmp_path / "rules.md"
+    doc.write_text("one\ntwo\n")
+    stamp = doc.stat()
+    conv = conversation_store.create_conversation(
+        workspace=str(tmp_path), labels={"omnigent.required_docs": doc.name}
+    )
+    spec = _spec(tmp_path)
+
+    def engine():
+        return build_policy_engine(
+            spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+        )
+
+    async def read(text: str, offset: int, truncated: bool = False) -> dict:
+        active = engine()
+        await active.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_RESULT,
+                tool_name="Read",
+                request_data={
+                    "name": "Read",
+                    "arguments": {"file_path": doc.name, "offset": offset},
+                },
+                content={"result": {"file": {"content": text}, "truncated": truncated}},
+            )
+        )
+        return next(v for k, v in active.session_state.items() if k.startswith("required_doc_"))
+
+    plan: dict[str, object] = {"name": "sys_journal_write_plan", "arguments": {}}
+    assert await _decide(engine(), plan) == PolicyAction.DENY
+    partial = await read("two\n", 2)
+    assert partial["lines"] == [2, 2] and partial["chars"] == 4
+    assert bool(partial["version"]) is local
+    clipped = await read("on", 1, truncated=True)
+    assert clipped["truncated"] and "lines" not in clipped
+    if local:
+        assert clipped["spans"][0]["lines"] == [2, 2]
+    assert await _decide(engine(), plan) == PolicyAction.ALLOW
+    doc.write_text("one\nNEW\n")
+    os.utime(doc, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    expected = PolicyAction.DENY if local else PolicyAction.ALLOW
+    assert await _decide(engine(), plan) == expected
+    updated = await read("NEW\n", 2)
+    if local:
+        assert len(updated["spans"]) == 1
+    assert await _decide(engine(), plan) == PolicyAction.ALLOW
+    doc.unlink()
+    assert await _decide(engine(), plan) == expected
+    monkeypatch.setenv(FEATURES_ENV_VAR, "-harness_controls")
+    assert await _decide(engine(), plan) == PolicyAction.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("command", "body", "expected"),
+    [
+        ("sed -n 3,6p guide.md", "third\nfourth\n", [3, 4]),
+        ("tail -n 2 guide.md", "third\nfourth\n", None),
+        ("cat guide.md", "one\n[stdout truncated: 3,200 characters omitted.]", None),
+    ],
+)
+def test_document_shell_exposure(command: str, body: str, expected: list[int] | None) -> None:
+    event = {
+        "type": "tool_result",
+        "data": {"result": body},
+        "request_data": {"name": "exec_command", "arguments": {"cmd": command}},
+        "context": {"conversation_id": "range", "labels": {"omnigent.required_docs": "guide.md"}},
+        "session_state": {},
+    }
+    evidence = harness_controls(event)["state_updates"][0]["value"]
+    assert evidence.get("lines") == expected
+    assert evidence.get("truncated", False) == ("truncated" in body)
+
+
+def test_document_ranges_preserve_blank_lines_and_reject_inconsistent_counts() -> None:
+    event: dict[str, Any] = {
+        "type": "tool_result",
+        "context": {"conversation_id": "blank", "labels": {"omnigent.required_docs": "a,b"}},
+        "session_state": {},
+        "request_data": {"name": "Bash", "arguments": {"command": "head a b"}},
+        "data": {"result": "==> a <==\n\nfirst\n\n\n==> b <==\n\nsecond\n"},
+    }
+    first, second = harness_controls(event)["state_updates"]
+    assert first["value"]["lines"] == [1, 3]
+    assert second["value"]["lines"] == [1, 2]
+    event["request_data"] = {"name": "sys_os_read", "arguments": {"path": "a", "offset": 2}}
+    for count, lines in [(2, [2, 3]), (4, None)]:
+        event["data"] = {"result": {"content": "a\u2028b", "returned_lines": count}}
+        evidence = harness_controls(event)["state_updates"][0]["value"]
+        assert evidence.get("lines") == lines

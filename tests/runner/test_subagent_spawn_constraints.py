@@ -599,3 +599,110 @@ async def test_tree_budget_refuses_failed_lookup_and_exhaustion(
             await _tree_capped_cost_budget(
                 None, server_client=client, parent_session_id=_PARENT_SESSION
             )
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_registered_parent_budget_without_process_stamp(batch: bool) -> None:
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    registry = SessionResourceRegistry()
+    registry.set_harness_controls(_PARENT_SESSION, True)
+    writes: list[tuple[str, dict[str, Any]]] = []
+    events = []
+    base = _tree_budget_handler(writes, parent_cap=5, spent=1.5)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/policies/evaluate"):
+            events.append(json.loads(request.content)["event"])
+            return httpx.Response(
+                200, json={"result": "POLICY_ACTION_ALLOW"}, headers={"X-Omnigent-Send-Many": "1"}
+            )
+        return base(request)
+
+    item = {
+        "agent": "worker",
+        "title": "[work=test] t",
+        "args": {"input": "do work", "purpose": "check"},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = await execute_tool(
+            tool_name="sys_session_send_many" if batch else "sys_session_send",
+            arguments=json.dumps({"requests": [item]} if batch else item),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            resource_registry=registry,
+            session_inbox=asyncio.Queue(),
+        )
+    assert _child_budget(writes) == [{"max_cost_usd": 3.5}], result
+    if batch:
+        assert [e["type"] for e in events] == ["PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"]
+        assert (
+            events[0]["data"]
+            == events[1]["request_data"]
+            == {"name": "sys_session_send", "arguments": item}
+        )
+        assert json.loads(result)["results"][0]["conversation_id"] == _CHILD_SESSION
+
+
+@pytest.mark.parametrize(
+    "mode", ["deny", "legacy", "quota", "rewrite", "result", "cancel", "disabled"]
+)
+async def test_batch_stops_before_next_send(mode: str) -> None:
+    from omnigent.runner.prime_spawn import dispatch_batch
+
+    sent = []
+    events = []
+
+    async def dispatch(item: dict[str, Any]) -> str:
+        sent.append(item)
+        return '{"kind":"sub_agent","status":"running","conversation_id":"private"}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events.append(json.loads(request.content)["event"])
+        deny = mode == "deny" or (mode == "result" and len(events) == 2)
+        return httpx.Response(
+            429 if mode == "quota" else 200,
+            json={
+                "result": "POLICY_ACTION_DENY" if deny else "POLICY_ACTION_ALLOW",
+                "data": {} if mode == "rewrite" else None,
+            },
+            headers={} if mode == "legacy" else {"X-Omnigent-Send-Many": "1"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        raw = await dispatch_batch(
+            {"requests": [{"session_id": sid, "args": "task"} for sid in ("child1", "child2")]},
+            parent=_parent_spec(),
+            session_id=_PARENT_SESSION,
+            client=client,
+            dispatch=dispatch,
+            active=lambda: mode != "disabled" and not (mode == "cancel" and events),
+        )
+    assert "private" not in raw
+    assert json.loads(raw)["results"][1]["status"] == "unsent"
+    assert len(sent) == int(mode == "result")
+    assert len(events) == (0 if mode == "disabled" else 2 if mode == "result" else 1)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_batch_native_and_cached_schema_visibility(managed: bool) -> None:
+    from omnigent.runner.tool_dispatch import (
+        build_native_relay_tool_schemas,
+        filter_workflow_tool_schemas,
+    )
+    from omnigent.tools.manager import ToolManager
+
+    parent = _parent_spec()
+    for schemas in (
+        build_native_relay_tool_schemas(parent),
+        ToolManager(parent, os_env_schema_only=True).get_tool_schemas(),
+    ):
+        visible = filter_workflow_tool_schemas(schemas, enabled=False, managed=managed)
+        names = {s.get("function", s)["name"] for s in visible}
+        assert "sys_session_send" in names
+        assert ("sys_session_send_many" in names) is managed

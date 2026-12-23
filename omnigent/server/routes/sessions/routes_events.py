@@ -66,6 +66,7 @@ from omnigent.host.frames import (
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
+from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -351,7 +352,9 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
+    delegation_source_id,
     native_subagent_terminal_status,
+    prepare_delegated_request,
     record_subagent_activity,
 )
 from omnigent.session_event_batch import (
@@ -2059,6 +2062,12 @@ def register_events_routes(
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
             body = orchestration_message(source.id, body.data.get("message"), context=context)
+            if delegation_source_id(conv) == source.id and harness_controls_apply(
+                source.labels, conv.labels
+            ):
+                body, _ = await asyncio.to_thread(
+                    prepare_delegated_request, conversation_store, source, body
+                )
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -3684,7 +3693,13 @@ def register_events_routes(
                 blocked_on=blocked_on,
             )
             if (
-                conv.parent_conversation_id is not None
+                (
+                    conv.parent_conversation_id is not None
+                    or (
+                        harness_controls_apply(conv.labels)
+                        and delegation_source_id(conv) is not None
+                    )
+                )
                 and status in {"idle", "failed"}
                 and conv.labels.get("omnigent.wrapper") != "claude-code-native-ui-subagent"
             ):

@@ -184,6 +184,7 @@ def test_session_tools_are_registered_for_every_agent(
         "sys_session_get_history",
     } <= names
     assert ("sys_session_send" in names) is spawn
+    assert ("sys_session_send_many" in names) is spawn
     assert ("sys_session_close" in names) is spawn
 
 

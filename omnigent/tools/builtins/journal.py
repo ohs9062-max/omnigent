@@ -28,6 +28,7 @@ from omnigent.entities.session_journal import (
     PLAN_NAME_MAX_CHARS,
     STEP_ID_MAX_CHARS,
     STEP_STATUSES,
+    VERDICT_STATUS,
 )
 from omnigent.entities.workflow import WORKFLOW_DESCRIPTION_MAX_CHARS, WORKFLOW_NAME_MAX_CHARS
 from omnigent.entities.workflow_questions import OPTIONS_MAX, OPTIONS_MIN, QUESTIONS_MAX
@@ -218,6 +219,17 @@ def _steps_schema(description: str) -> dict[str, Any]:
                         "and flags the work needs. Separate the parts with blank lines."
                     ),
                 },
+                "verify_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": (
+                        "For independent verification of local file changes, list the "
+                        "workspace-relative output paths on the verification step before "
+                        "dispatching its verifier. Keep them on replan. 64 files per plan."
+                    ),
+                },
                 "depends_on": {
                     "type": "array",
                     "items": {"type": "string", "pattern": _STEP_ID_PATTERN},
@@ -254,7 +266,9 @@ class SysJournalWriteStatusTool(Tool):
             "or recover them; they do not need human input just because they are slow. To ask, "
             "call sys_workflow_request_input instead, which writes it for you; 'failed' when its "
             "own work failed. text says why in a few words, and is required except for "
-            "started. Writing started on a done step reopens it. Every status needs "
+            "started. A verification step also takes a verdict, and names the verifier "
+            "session when it passed. "
+            "Writing started on a done step reopens it. Every status needs "
             "every step this one depends on to be done first; otherwise the write fails "
             "with step_not_ready, naming them. A user stopping you isn't a failure: leave "
             "the step started. In an unattended automation or its workers, needs_input is "
@@ -280,6 +294,25 @@ class SysJournalWriteStatusTool(Tool):
                     "description": (
                         "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish' or "
                         "'AGENTS.md requires owner approval before deploy'."
+                    ),
+                },
+                "verdict": {
+                    "type": "string",
+                    "enum": list(VERDICT_STATUS),
+                    "description": (
+                        "For a verification step only. With done: 'passed' when a separate "
+                        "verifier session checked the finished work against the request, or "
+                        "'waived' for low-risk work or a user-approved exemption (text says "
+                        "which). With failed: 'failed' when the check found the work wrong, "
+                        "or 'unverified' when it could not be checked. Delegated work needs "
+                        "a passed or waived verdict to finish."
+                    ),
+                },
+                "verifier": {
+                    "type": "string",
+                    "description": (
+                        "The sub-agent that did the check, by session ID or exact title; "
+                        "required for 'passed'. Start it after the work it checks is done."
                     ),
                 },
             },

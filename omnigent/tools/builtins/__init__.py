@@ -86,6 +86,7 @@ from omnigent.tools.builtins.spawn import (
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
     SysSessionListTool,
+    SysSessionSendManyTool,
     SysSessionSendTool,
     SysSessionShareTool,
 )
@@ -139,6 +140,7 @@ __all__ = [
     "SysSessionLinkPrTool",
     "SysSessionListTool",
     "SysSessionRenameTool",
+    "SysSessionSendManyTool",
     "SysSessionSendTool",
     "SysSessionShareTool",
     "SysSessionUpdateTool",

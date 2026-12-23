@@ -3677,6 +3677,7 @@ class WorkflowStep(BaseModel):
     name: str
     goal: str | None = None
     depends_on: list[str] = Field(default_factory=list)
+    verify_files: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkflowSummary(BaseModel):

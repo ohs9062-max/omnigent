@@ -381,7 +381,7 @@ _ASYNC_INBOX_TOOLS = frozenset(
 # Priority 5f: Sub-agent tools. ``sys_session_send`` creates or
 # continues child sessions. The read-only observability helpers
 # (peek/list/close) dispatch via ``_SESSION_QUERY_TOOLS`` below.
-_SUBAGENT_TOOLS = frozenset({"sys_session_send"})
+_SUBAGENT_TOOLS = frozenset({"sys_session_send", "sys_session_send_many"})
 _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 
 # Priority 5f.0a: Session-create write. ``sys_session_create`` spawns a
@@ -694,9 +694,11 @@ async def shape_turn_browser_tools(
 
 
 def filter_workflow_tool_schemas(
-    schemas: list[_JsonObject], *, enabled: bool
+    schemas: list[_JsonObject], *, enabled: bool, managed: bool = False
 ) -> list[_JsonObject]:
-    """Hide journal and workflow tools unless the server enables workflows."""
+    """Filter cached and native schemas using the server's session grants."""
+    if not managed:
+        schemas = _strip_tool_schemas(schemas, {"sys_session_send_many"})
     return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
 
 
@@ -2787,6 +2789,7 @@ def _subagent_launching_message(agent: str, title: object, task_id: str) -> str:
 async def _execute_subagent_tool(
     args: _JsonObject,
     *,
+    managed: bool = False,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
     agent_spec: AgentSpec | None = None,
@@ -3305,7 +3308,10 @@ async def _execute_subagent_tool(
         # cannot be set must not start the child.
         try:
             cost_budget = await _tree_capped_cost_budget(
-                cost_budget, server_client=server_client, parent_session_id=conversation_id
+                cost_budget,
+                server_client=server_client,
+                parent_session_id=conversation_id,
+                managed=managed,
             )
         except ValueError as exc:
             warning = await _teardown_failed_child(
@@ -3840,6 +3846,7 @@ async def _add_named_project(
 async def _tree_capped_cost_budget(
     cost_budget: _JsonObject | None,
     *,
+    managed: bool = False,
     server_client: httpx.AsyncClient,
     parent_session_id: str,
 ) -> _JsonObject | None:
@@ -3858,7 +3865,7 @@ async def _tree_capped_cost_budget(
     """
     from omnigent.policies.builtins.harness_controls import harness_controls_stamped
 
-    if not harness_controls_stamped():
+    if not managed and not harness_controls_stamped():
         return cost_budget
     try:
         snap = await _get_session_metadata(
@@ -4929,6 +4936,7 @@ async def _session_create_from_config_path(
 async def _execute_web_fetch_tool(
     args: _JsonObject,
     *,
+    managed: bool = False,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
     agent_spec: AgentSpec | None,
@@ -4985,6 +4993,7 @@ async def _execute_web_fetch_tool(
             "args": prompt,
             "title": session_name,
         },
+        managed=managed,
         server_client=server_client,
         conversation_id=conversation_id,
         agent_spec=agent_spec,
@@ -9207,6 +9216,7 @@ async def execute_tool(
     call_id: str | None = None,
     invocation_id: str | None = None,
     caller_user_id: str | None = None,
+    operation_active: Callable[[str], bool] | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
 ) -> str:
     """
@@ -9368,14 +9378,43 @@ async def execute_tool(
                 session_workspace=session_workspace,
             )
         elif tool_name in _SUBAGENT_TOOLS:
-            output = await _execute_subagent_tool(
-                args,
-                server_client=server_client,
-                conversation_id=conversation_id,
-                agent_spec=agent_spec,
-                publish_event=publish_event,
-                session_inbox=session_inbox,
-            )
+
+            def managed_session() -> bool:
+                return bool(
+                    resource_registry is not None
+                    and conversation_id
+                    and resource_registry.harness_controls_apply(conversation_id)
+                )
+
+            async def dispatch_child(item: _JsonObject) -> str:
+                return await _execute_subagent_tool(
+                    item,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                    agent_spec=agent_spec,
+                    publish_event=publish_event,
+                    session_inbox=session_inbox,
+                    managed=managed_session(),
+                )
+
+            if tool_name == "sys_session_send_many":
+                if not (managed_session() and server_client and conversation_id and agent_spec):
+                    return "Error: sys_session_send_many requires a managed session"
+                from omnigent.runner.prime_spawn import dispatch_batch
+
+                output = await dispatch_batch(
+                    args,
+                    parent=agent_spec,
+                    session_id=conversation_id,
+                    client=server_client,
+                    dispatch=dispatch_child,
+                    active=lambda: (
+                        managed_session()
+                        and (operation_active is None or operation_active(conversation_id))
+                    ),
+                )
+            else:
+                output = await dispatch_child(args)
         elif tool_name in _LIST_MODELS_TOOLS:
             output = await _execute_list_models_tool(agent_spec=agent_spec)
         elif tool_name == SysSessionMessageTool.name():
@@ -9447,6 +9486,11 @@ async def execute_tool(
         elif tool_name in _WEB_FETCH_TOOLS:
             output = await _execute_web_fetch_tool(
                 args,
+                managed=bool(
+                    resource_registry is not None
+                    and conversation_id
+                    and resource_registry.harness_controls_apply(conversation_id)
+                ),
                 server_client=server_client,
                 conversation_id=conversation_id,
                 agent_spec=agent_spec,

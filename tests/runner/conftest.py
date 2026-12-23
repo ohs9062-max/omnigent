@@ -958,3 +958,9 @@ def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     latest: dict[str, str] = {}
     monkeypatch.setattr(session_instructions, "_latest", latest)
     return latest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runner_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runner startup clears the invoking session's stamp before serving sessions."""
+    monkeypatch.delenv("OMNIGENT_HARNESS_CONTROLS", raising=False)

@@ -6415,6 +6415,7 @@ def create_runner_app(
             start_tool_relay,
         )
 
+        managed = resource_registry.harness_controls_apply(session_id)
         workflows_enabled = await server_workflows_enabled(server_client)
 
         try:
@@ -6431,7 +6432,11 @@ def create_runner_app(
             # Keep it: once resolution recovers, the resolved spec differs
             # from the stored one and the relay rebuilds then.
             binding = _session_comment_relays.get(session_id)
-            if binding is not None and binding.workflows_enabled == workflows_enabled:
+            if (
+                binding is not None
+                and binding.managed == managed
+                and binding.workflows_enabled == workflows_enabled
+            ):
                 return
             spec_entry = binding.spec_entry if binding is not None else None
 
@@ -6467,6 +6472,7 @@ def create_runner_app(
         if (
             current is not None
             and current.spec_entry is spec_entry
+            and current.managed == managed
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
@@ -6491,6 +6497,7 @@ def create_runner_app(
         if (
             current is not None
             and current.spec_entry is spec_entry
+            and current.managed == managed
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
@@ -6508,6 +6515,7 @@ def create_runner_app(
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
+            managed=managed,
             enabled=workflows_enabled,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
@@ -6537,6 +6545,7 @@ def create_runner_app(
             if (
                 current is not None
                 and current.spec_entry is spec_entry
+                and current.managed == managed
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
                 and current.host_chrome == host_chrome
@@ -6691,6 +6700,7 @@ def create_runner_app(
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
             routing_available=relay_routing,
+            managed=managed,
             host_chrome=host_chrome,
         )
         # Close last: the new advertisement is already written, and
@@ -7193,6 +7203,7 @@ def create_runner_app(
 
         _spec_tools = filter_workflow_tool_schemas(
             _session_tool_schemas.get(conv) or [],
+            managed=resource_registry.harness_controls_apply(conv),
             enabled=await server_workflows_enabled(server_client),
         )
         from omnigent.runner.tool_dispatch import shape_turn_browser_tools

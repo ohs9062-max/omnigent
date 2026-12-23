@@ -28,8 +28,8 @@ write hidden checkpoints; copied references point to the fork's own entries.
 | Kind     | Written by | Fields                                                                       |
 | -------- | ---------- | ---------------------------------------------------------------------------- |
 | `plan`   | agent      | `name`, `steps` (the whole graph), `version` (set by Omnigent), `source`     |
-| `status` | agent      | `status` (`started`, `done`, `needs_input` or `failed`) and `text`, for one step |
-| `note`   | agent      | `body`: Markdown whose first line serves as the summary                             |
+| `status` | agent      | `status` (`started`, `done`, `needs_input` or `failed`) and `text`, for one step; a verification step adds `verdict` and `verifier` |
+| `note`   | agent      | `body`: Markdown whose first line is the summary                             |
 
 The newest `plan` entry is the session's current plan; earlier ones stay as
 history, numbered v1, v2, …. A plan has a name that says its goal in a few
@@ -59,6 +59,20 @@ The newest status for a step is its current one:
   answer (or a dismissal) reaches the session as a `[System: …]` message that
   starts the agent's next turn. An unanswered question expires after a day.
 - `failed`: the step's own work failed.
+
+A verification step's status can carry a `verdict`: `passed` or `waived` with
+`done`, `failed` or `unverified` with `failed`. `passed` names its `verifier`, the
+sub-agent that did the check, by session ID or exact title. With harness controls
+on, a session that delegated work can't end its turn cleanly until one
+verification step is `waived` or has a `passed` verdict that the journal backs up:
+
+- the verifier is a sub-agent of this session and its latest result is `completed`;
+- it was started after some work was done, so the only worker can't check itself;
+- no other sub-agent has returned work since.
+
+The gate blocks the same reason at most twice, then lets the stop through. The
+`omnigent.completion` label keeps how it ended: `verified: <session ID>`,
+`waived: <why>` or `unresolved: <reason>`.
 
 The workflow skill keeps the agent working while any step is ready or started:
 it ends its turn only once everything left is done, failed or waiting for the
@@ -120,7 +134,7 @@ spec can drop it with `tool_groups.journal: false` (see
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sys_journal_read(conversation_id?, kind?, step?, cursor?, limit?)` | Returns entries as compact lines, oldest first within the page, and `page.next_cursor` for older ones. With no arguments it reads the caller's newest entries. `kind: "plan"` returns plans with their full graphs. Another session's journal needs read access to that session. |
 | `sys_journal_write_plan(name, steps, workflow_id?, description?)`  | Sets the session's plan: its name and the whole graph; returns `{id, position, version}`. `workflow_id` names the saved workflow the plan starts a run of. `description` is a workflow planning chat's proposed workflow description; the server refuses one too large to save as the workflow's. |
-| `sys_journal_write_status(status, step?, text?)`                    | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
+| `sys_journal_write_status(status, step?, text?, verdict?, verifier?)` | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
 | `sys_journal_write_note(body, step?)`                               | Adds a note.                                                                                                                                                                                                                                                                    |
 | `sys_workflow_request_input(step, questions)`                      | Asks the user about a task in the current plan and waits a few minutes for the answer. It marks the task `needs_input` with the first question, raises the questions as an elicitation in the Inbox with the options as buttons, and returns `{answered, answers}`, or `{answered: false, still_open: true}` when no answer came in time; a later answer reaches the session as a message. |
 | `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. |
@@ -649,3 +663,16 @@ each session's next position. An append locks only its session's heads row, so
 one session's appends run in order without slowing other sessions or the
 session's own metadata updates. An entry's `content` is compressed JSON, at
 most 16,383 bytes stored.
+
+### File-bound verification in managed sessions
+
+A verification step can include `"verify_files": ["src/a.py", "tests/test_a.py"]`.
+Declare these workspace-relative paths before dispatch and keep them on replans.
+The plan accepts up to 64 paths in total. For new controlled dispatches,
+`dispatch.file_versions` binds each step to its name, goal, dependency graph
+and declared file metadata. A change to the goal or a prerequisite invalidates
+the affected verdict even without a file list. Local single-user servers
+compare it at Stop. Missing or changed evidence requires a fresh dispatch and
+verdict. Remote targets cannot supply this evidence. Without declared files
+the existing journal checks still apply. A file fingerprint establishes
+version continuity only. See [verification limits](../design/designs/independent-verification.md).

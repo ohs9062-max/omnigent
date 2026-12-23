@@ -1324,6 +1324,31 @@ def register_hooks_routes(
                 f"Session {session_id!r} not found.",
                 code=ErrorCode.NOT_FOUND,
             )
+        # A batch runner needs a positive acknowledgement from a server that
+        # supports task claims. Older servers omit this header and cannot launch.
+        batch_headers: dict[str, str] = {}
+        if (
+            phase == Phase.TOOL_CALL
+            and resolved_name == "sys_session_send"
+            and request.headers.get("X-Omnigent-Send-Many") == "1"
+        ):
+            root_id = conv.root_conversation_id or conv.id
+            root = (
+                conv
+                if root_id == conv.id
+                else await asyncio.to_thread(conversation_store.get_conversation, root_id)
+            )
+            if (
+                is_read_only
+                or root is None
+                or not harness_controls_apply(conv.labels, root.labels)
+            ):
+                return Response(
+                    content=json.dumps({"result": "POLICY_ACTION_DENY"}),
+                    media_type="application/json",
+                )
+            batch_headers["X-Omnigent-Send-Many"] = "1"
+
         # Only the matching web prompt has already passed POST /events.
         # An unrelated terminal prompt relies on this hook as its sole gate.
         if phase == Phase.REQUEST:
@@ -1564,6 +1589,7 @@ def register_hooks_routes(
                             add_audit_attrs(policy_reason=approval_body["reason"])
                         return Response(
                             content=json.dumps(approval_body),
+                            headers=batch_headers,
                             media_type="application/json",
                         )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
@@ -1649,6 +1675,7 @@ def register_hooks_routes(
             if _relay is not None and not _relay.task.done():
                 _llm_response_denied_turns[session_id] = result.denial_reason
         return Response(
+            headers=batch_headers,
             content=json.dumps(resp_body),
             media_type="application/json",
         )

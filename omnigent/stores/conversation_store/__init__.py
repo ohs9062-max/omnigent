@@ -1907,6 +1907,7 @@ class ConversationStore(ABC):
         *,
         expected: str | None,
         value: str | None,
+        guard: tuple[str, dict[str, str | None]] | None = None,
     ) -> bool:
         """
         Change one label only while it still holds *expected*.
@@ -1920,11 +1921,18 @@ class ConversationStore(ABC):
         :param expected: The value the label must still hold, or ``None`` for
             a label that must still be absent.
         :param value: The new value, or ``None`` to delete the label.
+        :param guard: Optional session ID and required label values for the same write.
+            A value of None requires that label to be absent.
         :returns: Whether the label held *expected* and was changed.
         :raises ValueError: If *expected* and *value* are both ``None``.
         """
         if expected is None and value is None:
             raise ValueError("replace_label_if needs an expected value or a new value")
+        if guard:
+            owner, required = guard
+            observed = self.get_labels(owner, tuple(required))
+            if any(observed.get(k) != v for k, v in required.items()):
+                return False
         conversation = self.get_conversation(conversation_id)
         if conversation is None or conversation.labels.get(key) != expected:
             return False

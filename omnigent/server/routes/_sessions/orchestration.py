@@ -16,7 +16,6 @@ import re
 import secrets
 import time
 import uuid
-from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -110,6 +109,7 @@ from omnigent.native.permission_modes import (
     manual_review_launch_args,
 )
 from omnigent.planes.api import RoleSessionRequest
+from omnigent.policies.builtins.harness_controls import harness_controls_apply
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -495,6 +495,11 @@ from omnigent.server.startup_inputs import (
 from omnigent.server.stop_gate import refuse_duplicate_running_child
 from omnigent.server.subagent_activity import (
     claude_subagent_completion_markers,
+    delegation_source_id,
+    native_dispatch_alias,
+    prepare_child_request,
+    record_child_attempt,
+    record_child_dispatch,
     record_claude_subagent_return,
     record_subagent_activity,
 )
@@ -3954,7 +3959,6 @@ async def _persist_external_conversation_item_unlocked(
         # hand it to THIS message (see ``omnigent.runtime.pending_inputs``).
         # A managed root must not attach an unrelated pending web submission
         # to a direct terminal message just because it arrived first.
-        from omnigent.policies.builtins.harness_controls import harness_controls_apply
 
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
@@ -3972,7 +3976,12 @@ async def _persist_external_conversation_item_unlocked(
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
             **({"prefer_verbatim": True} if managed_input else {}),
-            **({"report_ambiguity": True} if on_input_receipt is not None else {}),
+            **(
+                {"report_ambiguity": True}
+                if on_input_receipt is not None
+                or (delegation_source_id(conv) is not None and harness_controls_apply(conv.labels))
+                else {}
+            ),
         )
         drained = matched.matched
         match_method = matched.match_method
@@ -4112,6 +4121,17 @@ async def _persist_external_conversation_item_unlocked(
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
+        if (
+            drained is not None
+            and match_method in {"normalized_text", "attachment_normalized_text"}
+            and delegation_source_id(conv) is not None
+            and harness_controls_apply(conv.labels)
+        ):
+            batch.extend(
+                await asyncio.to_thread(
+                    native_dispatch_alias, conversation_store, conv, item, drained.pending_id
+                )
+            )
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
             conversation=conv,
@@ -9258,6 +9278,11 @@ async def _forward_event_to_runner(
     """
     import uuid
 
+    requirement_version = None
+    if delegation_source_id(conv) is not None and harness_controls_apply(conv.labels):
+        body, requirement_version = await asyncio.to_thread(
+            prepare_child_request, conversation_store, conv, body
+        )
     turn_id = f"turn_{uuid.uuid4().hex}"
     # A web send is persisted under its client stable id (see _web_send_stable_id).
     item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
@@ -9718,6 +9743,14 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
+    if requirement_version is not None:
+        await asyncio.to_thread(
+            record_child_dispatch,
+            conversation_store,
+            conv,
+            persisted_items[0].id,
+            requirement_version,
+        )
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -9728,9 +9761,10 @@ async def _forward_event_to_runner(
         runner_body["content"] = runner_message_content(
             runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
         )
-    forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
-    if persisted_items[0].id not in forwarded_ids:
-        forwarded_ids.append(persisted_items[0].id)
+    forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, {})
+    forwarded_ids[persisted_items[0].id] = requirement_version is not None
+    if len(forwarded_ids) > 16:
+        del forwarded_ids[next(iter(forwarded_ids))]
     try:
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -10403,10 +10437,20 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        requirement_version = None
+        if (
+            queues_message
+            and delegation_source_id(conv) is not None
+            and harness_controls_apply(conv.labels)
+        ):
+            body, requirement_version = await asyncio.to_thread(
+                prepare_child_request, conversation_store, conv, body
+            )
+            content = cast(list[dict[str, Any]], body.data["content"])
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
-                content,
+                cast(list[dict[str, Any]], content),
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
@@ -10560,6 +10604,14 @@ async def _dispatch_session_event_to_runner_impl(
             ):
                 await _record_turn_actor(conversation_store, session_id, created_by)
             if pending_id is not None:
+                if requirement_version is not None:
+                    await asyncio.to_thread(
+                        record_child_dispatch,
+                        conversation_store,
+                        conv,
+                        pending_id,
+                        requirement_version,
+                    )
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
                 runner_client,
@@ -11613,6 +11665,7 @@ async def _relay_runner_stream_once(
     current_response_id: str | None = None
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
+    pending_subagent_dispatch_id: str | None = None
     pending_subagent_return_status = "completed"
     # Model/agent label from the turn header, stamped on text segments
     # flushed at tool-call boundaries (the boundary event carries no model).
@@ -11853,6 +11906,7 @@ async def _relay_runner_stream_once(
                                     else pending_subagent_return_status
                                 ),
                                 from_runner=True,
+                                dispatch_id=pending_subagent_dispatch_id,
                             )
                             pending_subagent_return_id = None
                         if status:
@@ -11980,7 +12034,19 @@ async def _relay_runner_stream_once(
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
+                        if pending_subagent_return_id and pending_subagent_dispatch_id:
+                            await record_subagent_activity(
+                                session_id,
+                                "returned",
+                                conversation_store,
+                                turn_id=pending_subagent_return_id,
+                                status=pending_subagent_return_status,
+                                from_runner=True,
+                                dispatch_id=pending_subagent_dispatch_id,
+                                journal_only=True,
+                            )
                         pending_subagent_return_id = None
+                        pending_subagent_dispatch_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
@@ -11992,19 +12058,32 @@ async def _relay_runner_stream_once(
                             opener = _session_response_opener_cache.get(session_id)
                             if opener is None or opener[0] != _rid:
                                 echoed_item = input_attributes(event).get("persisted_item_id")
+                                journaled = False
                                 forwarded_ids = _session_forwarded_input_ids.get(session_id)
                                 if (
                                     isinstance(echoed_item, str)
                                     and forwarded_ids is not None
                                     and echoed_item in forwarded_ids
                                 ):
-                                    forwarded_ids.remove(echoed_item)
+                                    journaled = forwarded_ids.pop(echoed_item)
                                     if not forwarded_ids:
                                         _session_forwarded_input_ids.pop(session_id, None)
                                     opener_item_id = echoed_item
                                 else:
                                     opener_item_id = None
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
+                                if (
+                                    journaled
+                                    and isinstance(echoed_item, str)
+                                    and harness_controls_apply()
+                                ):
+                                    await asyncio.to_thread(
+                                        record_child_attempt,
+                                        conversation_store,
+                                        session_id,
+                                        echoed_item,
+                                        _rid,
+                                    )
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
@@ -12157,6 +12236,13 @@ async def _relay_runner_stream_once(
                         if _deny_reason is not None and text_acc:
                             _llm_response_denied_turns[session_id] = _deny_reason
                         pending_subagent_return_id = current_response_id
+                        pending_subagent_dispatch_id = None
+                        if harness_controls_apply():
+                            echoed = input_attributes(event).get("persisted_item_id")
+                            if isinstance(echoed, str):
+                                pending_subagent_dispatch_id = echoed
+                                if isinstance(turn_response_id, str):
+                                    pending_subagent_return_id = turn_response_id
                         pending_subagent_return_status = {
                             "response.failed": "failed",
                             "response.cancelled": "cancelled",

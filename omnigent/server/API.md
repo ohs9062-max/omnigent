@@ -1799,3 +1799,11 @@ matching decision; it does not prove that the named submission executed.
 - Additional output item types: `image_generation_call`, `web_search_call`, `file_search_call`,
   `code_interpreter_call`, `mcp_tool_call`, `computer_call`, `local_shell_call`, `apply_patch_call`,
   `compaction`
+
+### Managed batch admission
+
+For each item in `sys_session_send_many`, the runner posts a `sys_session_send`
+tool call to `/v1/sessions/{session_id}/policies/evaluate` with
+`X-Omnigent-Send-Many: 1`. Admission requires the matching response header
+and an unmodified allow decision. An older server cannot acknowledge this
+contract. A denied or rewritten result is withheld and ends admission.

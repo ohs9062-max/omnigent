@@ -12638,8 +12638,14 @@ def _reject_server_reserved_label_seed(
     if not labels:
         return
     from omnigent.server.startup_inputs import SENT_AT_LABEL
+    from omnigent.server.task_claim import CLAIM_PREFIX
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
+    for key in tuple(labels):
+        if key.startswith(CLAIM_PREFIX):
+            if not at_creation:
+                raise OmnigentError("Task claims are server-owned", code=ErrorCode.INVALID_INPUT)
+            del labels[key]
     if SENT_AT_LABEL in labels:
         if not at_creation:
             # The drain holds later saved inputs behind this time, so a client may not set it.

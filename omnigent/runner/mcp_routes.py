@@ -388,6 +388,7 @@ def register_mcp_routes(
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
                         request_compaction=request_origin_compaction,
+                        operation_active=mcp_execution_registry.current_operation_can_execute,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

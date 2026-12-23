@@ -5342,6 +5342,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str | None,
         value: str | None,
+        guard: tuple[str, dict[str, str | None]] | None = None,
     ) -> bool:
         """Change one label in a single conditional write. See base class for contract."""
         from sqlalchemy.exc import IntegrityError
@@ -5352,9 +5353,31 @@ class SqlAlchemyConversationStore(ConversationStore):
             value = _prepare_label_updates({key: value})[key]
         else:
             _prepare_label_updates({key: ""})
+
+        def matches_guard(session: Session) -> bool:
+            if guard is None:
+                return True
+            owner, required = guard
+            # Serialize absent receipt checks with other guarded writers. Lock the
+            # dispatch row too, since ordinary stamp upserts need no parent lock.
+            self._lock_conversation(session, owner)
+            rows = session.execute(
+                select(SqlConversationLabel.key, SqlConversationLabel.value)
+                .where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == owner,
+                    SqlConversationLabel.key.in_(tuple(required)),
+                )
+                .with_for_update()
+            )
+            observed = dict(rows.tuples().all())
+            return all(observed.get(k) == v for k, v in required.items())
+
         if expected is None:
 
-            def insert_absent(session: Session) -> None:
+            def insert_absent(session: Session) -> bool:
+                if not matches_guard(session):
+                    return False
                 if key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
                     self._lock_conversation(session, conversation_id)
                 session.execute(
@@ -5367,14 +5390,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
 
+                return True
+
             try:
-                run_write_transaction(
+                return run_write_transaction(
                     self._conv_session_immediate, "replace_label_if", insert_absent
                 )
             except IntegrityError:
                 # Another writer set the label first.
                 return False
-            return True
         match = (
             SqlConversationLabel.workspace_id == current_workspace_id(),
             SqlConversationLabel.conversation_id == conversation_id,
@@ -5383,6 +5407,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         def write(session: Session) -> bool:
+            if not matches_guard(session):
+                return False
             if key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
                 self._lock_conversation(session, conversation_id)
             statement = (

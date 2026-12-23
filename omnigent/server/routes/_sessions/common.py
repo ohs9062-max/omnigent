@@ -720,9 +720,10 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 
 
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Values indicate a journaled child dispatch.
 # Pending forwards survive response end for queued turns; idle/failure and handoff drop them.
 # Bound both the pending IDs per session and the number of retained sessions.
-_session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache(
+_session_forwarded_input_ids: WorkspaceScopedCache[str, dict[str, bool]] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=1024)
 )
 _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (

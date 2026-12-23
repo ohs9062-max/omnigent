@@ -6664,3 +6664,38 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("workflow", [False, True])
+async def test_scheduled_copy_first_input_frames_user_requests(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, managed: bool, workflow: bool
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.scheduled.fire import _scheduled_dispatch_input
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    store = SqlAlchemyConversationStore(db_uri)
+    copied = store.create_conversation()
+    original, latest = store.append(
+        copied.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"turn-{i}",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+            )
+            for i, text in enumerate(("First requirement", "Updated requirement"))
+        ],
+    )
+    task = _task(source_session_id="source", workflow_id="a" * 32 if workflow else None)
+    deps = _deps(FakeScheduledTaskStore(), conversation_store=store)
+    event = await _scheduled_dispatch_input(deps, copied, task, managed=managed)
+    block = event.data["content"][-1]["text"]
+    assert f"item {original.id}" in block and "First requirement" in block
+    assert f"item {latest.id}" in block and "Updated requirement" in block
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-harness_controls")
+    off = await _scheduled_dispatch_input(deps, copied, task, managed=managed)
+    assert len(off.data["content"]) == 1

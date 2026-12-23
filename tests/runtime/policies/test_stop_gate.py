@@ -6,11 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.entities.session_journal import VERDICT_STATUS
 from omnigent.errors import OmnigentError
 from omnigent.harnesses.claude_native import hook as claude_hook
 from omnigent.policies.builtins.harness_controls import HARNESS_CONTROLS_LABEL_KEY
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
-from omnigent.server.session_journal import open_store
+from omnigent.server.session_journal import open_store as open_journal
 from omnigent.server.stop_gate import (
     COMPLETION_LABEL,
     STOP_GATE_LABEL,
@@ -18,11 +19,18 @@ from omnigent.server.stop_gate import (
     refuse_duplicate_running_child,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.session_journal_store import SessionJournalStore
 
 _PLAN = {
     "name": "p",
     "steps": [{"id": "build", "name": "Build"}, {"id": "verify", "name": "Verify"}],
 }
+
+
+def open_store(store: object) -> SessionJournalStore:
+    journal = open_journal(store)
+    assert journal is not None
+    return journal
 
 
 def _status(store: SqlAlchemyConversationStore, sid: str, step: str, status: str) -> None:
@@ -198,24 +206,179 @@ def test_dispatch_with_plan_lacking_verification_blocks(conversation_store, on) 
     assert "no verification step" in reason
 
 
-def test_dispatch_with_verification_step_passes_and_no_dispatch_not_required(  # type: ignore[no-untyped-def]
-    conversation_store, on
-) -> None:
-    parent = conversation_store.create_conversation()
-    _dispatch(conversation_store, parent.id, "c1")
-    _plan(conversation_store, parent.id)  # has a "Verify" step
-    _status(conversation_store, parent.id, "build", "done")
-    _status(conversation_store, parent.id, "verify", "done")
-    assert evaluate_stop_gate(conversation_store, parent) == []
-    solo = conversation_store.create_conversation()
-    open_store(conversation_store).append(
-        solo.id,
-        "plan",
-        {"name": "p", "steps": [{"id": "build", "name": "Build"}]},
-        idempotency_key="plan",
+def _returned(store, parent: str, child: str, status: str = "completed", n: int = 1) -> None:  # type: ignore[no-untyped-def]
+    open_store(store).append(
+        parent,
+        "dispatch_result",
+        {"child": child, "status": status},
+        idempotency_key=f"{child}-r{n}",
     )
+
+
+def _verdict(  # type: ignore[no-untyped-def]
+    store, sid: str, verdict: str, verifier: str | None = None, step: str = "verify", n: int = 1
+) -> None:
+    content = {"status": VERDICT_STATUS[verdict], "text": "because", "verdict": verdict}
+    if verifier is not None:
+        content["verifier"] = verifier
+    open_store(store).append(sid, "status", content, idempotency_key=f"{step}-v{n}", step=step)
+
+
+_WORKER, _CHECKER = "a" * 32, "b" * 32
+
+
+def _worked(store) -> str:  # type: ignore[no-untyped-def]
+    """A session with a plan whose worker returned and whose build step is done."""
+    sid = store.create_conversation().id
+    _plan(store, sid)
+    _dispatch(store, sid, _WORKER, "Build it")
+    _returned(store, sid, _WORKER)
+    _status(store, sid, "build", "done")
+    return sid
+
+
+def _checked(store) -> str:  # type: ignore[no-untyped-def]
+    """Like :func:`_worked`, with a second child that finished checking the work."""
+    sid = _worked(store)
+    _dispatch(store, sid, _CHECKER, "Check it")
+    _returned(store, sid, _CHECKER)
+    return sid
+
+
+def _stop(store, sid: str) -> list[str]:  # type: ignore[no-untyped-def]
+    return evaluate_stop_gate(store, store.get_conversation(sid))
+
+
+def test_undelegated_work_needs_no_verification(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    solo = conversation_store.create_conversation()
+    plan = {"name": "p", "steps": [{"id": "build", "name": "Build"}]}
+    open_store(conversation_store).append(solo.id, "plan", plan, idempotency_key="plan")
     _status(conversation_store, solo.id, "build", "done")
     assert evaluate_stop_gate(conversation_store, solo) == []
+    assert _labels(conversation_store, solo.id) == {}
+
+
+def test_done_verification_without_verdict_blocks_and_says_how(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = _worked(conversation_store)
+    _status(conversation_store, sid, "verify", "done")
+    (reason,) = _stop(conversation_store, sid)
+    assert "done without a verdict" in reason and "verdict 'passed'" in reason
+    assert f"{_WORKER} (Build it)" in reason
+
+
+@pytest.mark.parametrize("verifier", [_CHECKER, _CHECKER[:8], "Check it"])
+def test_independent_check_passes_and_is_recorded(conversation_store, on, verifier: str) -> None:  # type: ignore[no-untyped-def]
+    sid = _checked(conversation_store)
+    _verdict(conversation_store, sid, "passed", verifier)
+    assert _stop(conversation_store, sid) == []
+    assert _labels(conversation_store, sid) == {COMPLETION_LABEL: f"verified: {_CHECKER}"}
+
+
+def test_unchanged_outcome_is_not_written_again(conversation_store, on, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    sid = _checked(conversation_store)
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    assert _stop(conversation_store, sid) == []
+    monkeypatch.setattr(conversation_store, "set_labels", lambda *_a: pytest.fail("rewritten"))
+    assert _stop(conversation_store, sid) == []
+
+
+@pytest.mark.parametrize("verifier", ["c" * 32, _CHECKER[:7], "Check"])
+def test_unknown_verifier_blocks(conversation_store, on, verifier: str) -> None:  # type: ignore[no-untyped-def]
+    sid = _checked(conversation_store)
+    _verdict(conversation_store, sid, "passed", verifier)
+    (reason,) = _stop(conversation_store, sid)
+    assert "is not a sub-agent of this session" in reason
+
+
+def test_only_worker_cannot_verify_itself(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = _worked(conversation_store)
+    _verdict(conversation_store, sid, "passed", _WORKER)
+    (reason,) = _stop(conversation_store, sid)
+    assert "started before any work was done" in reason
+
+
+def test_check_of_the_coordinators_own_work_counts(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = conversation_store.create_conversation().id
+    _plan(conversation_store, sid)
+    _status(conversation_store, sid, "build", "done")
+    _dispatch(conversation_store, sid, _CHECKER, "Check it")
+    _returned(conversation_store, sid, _CHECKER)
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    assert _stop(conversation_store, sid) == []
+
+
+def test_only_the_steps_it_depends_on_count_as_checked_work(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = conversation_store.create_conversation().id
+    steps = [
+        {"id": "read", "name": "Read"},
+        {"id": "build", "name": "Build"},
+        {"id": "verify", "name": "Verify", "depends_on": ["build"]},
+    ]
+    open_store(conversation_store).append(
+        sid, "plan", {"name": "p", "steps": steps}, idempotency_key="plan"
+    )
+    _status(conversation_store, sid, "read", "done")
+    _dispatch(conversation_store, sid, _CHECKER)
+    _returned(conversation_store, sid, _CHECKER)
+    _status(conversation_store, sid, "build", "done")
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    (reason,) = _stop(conversation_store, sid)
+    assert "started before any work was done" in reason
+
+
+@pytest.mark.parametrize("status", [None, "failed", "cancelled"])
+def test_verifier_that_did_not_complete_blocks(conversation_store, on, status) -> None:  # type: ignore[no-untyped-def]
+    sid = _worked(conversation_store)
+    _dispatch(conversation_store, sid, _CHECKER)
+    if status:
+        _returned(conversation_store, sid, _CHECKER, status)
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    (reason,) = _stop(conversation_store, sid)
+    assert f"did not complete ({status or 'no result yet'})" in reason
+
+
+def test_work_after_the_check_makes_it_stale_until_checked_again(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = _checked(conversation_store)
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    _returned(conversation_store, sid, _WORKER, n=2)
+    (reason,) = _stop(conversation_store, sid)
+    assert "other work came back after" in reason
+    _returned(conversation_store, sid, _CHECKER, n=2)  # the resumed verifier looked again
+    assert "verify the latest" in _stop(conversation_store, sid)[0]
+    _verdict(conversation_store, sid, "passed", _CHECKER, n=2)
+    assert _stop(conversation_store, sid) == []
+
+
+def test_waived_passes_but_is_recorded_as_waived(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = _worked(conversation_store)
+    _verdict(conversation_store, sid, "waived")
+    assert _stop(conversation_store, sid) == []
+    assert _labels(conversation_store, sid) == {COMPLETION_LABEL: "waived: because"}
+
+
+@pytest.mark.parametrize("verdict", ["failed", "unverified"])
+def test_failed_and_unverified_keep_the_step_open(conversation_store, on, verdict: str) -> None:  # type: ignore[no-untyped-def]
+    sid = _checked(conversation_store)
+    _verdict(conversation_store, sid, verdict, _CHECKER)
+    assert _stop(conversation_store, sid) == [f"plan steps not done: Verify ({verdict})"]
+    assert _stop(conversation_store, sid) == []
+    label = _labels(conversation_store, sid)[COMPLETION_LABEL]
+    assert label == f"unresolved: plan steps not done: Verify ({verdict})"
+
+
+def test_verdict_marks_a_verification_step_whatever_its_name(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
+    sid = conversation_store.create_conversation().id
+    steps = [{"id": "build", "name": "Build"}, {"id": "audit", "name": "Audit"}]
+    open_store(conversation_store).append(
+        sid, "plan", {"name": "p", "steps": steps}, idempotency_key="plan"
+    )
+    _dispatch(conversation_store, sid, _WORKER)
+    _returned(conversation_store, sid, _WORKER)
+    _status(conversation_store, sid, "build", "done")
+    _dispatch(conversation_store, sid, _CHECKER)
+    _returned(conversation_store, sid, _CHECKER)
+    _verdict(conversation_store, sid, "passed", _CHECKER, step="audit")
+    assert _stop(conversation_store, sid) == []
 
 
 def test_duplicate_running_child_refused_then_allowed_after_finish(  # type: ignore[no-untyped-def]
@@ -315,7 +478,7 @@ def test_explicit_verification_id_with_localized_name(  # type: ignore[no-untype
     if step_id == "unverified":
         assert len(reasons) == 1 and "no verification step" in reasons[0]
     else:
-        assert not reasons
+        assert len(reasons) == 1 and "done without a verdict" in reasons[0]
 
 
 def test_completed_verification_cannot_cover_a_later_dispatch(conversation_store, on) -> None:  # type: ignore[no-untyped-def]
@@ -323,7 +486,7 @@ def test_completed_verification_cannot_cover_a_later_dispatch(conversation_store
     _plan(conversation_store, parent.id)
     _dispatch(conversation_store, parent.id, "first")
     _status(conversation_store, parent.id, "build", "done")
-    _status(conversation_store, parent.id, "verify", "done")
+    _verdict(conversation_store, parent.id, "waived")
     assert not evaluate_stop_gate(conversation_store, parent)
     _dispatch(conversation_store, parent.id, "second")
     (reason,) = evaluate_stop_gate(conversation_store, parent)
@@ -333,7 +496,7 @@ def test_completed_verification_cannot_cover_a_later_dispatch(conversation_store
     journal.append(
         parent.id,
         "status",
-        {"status": "done", "text": "checked the second output"},
+        {"status": "done", "verdict": "waived", "text": "checked the second output"},
         idempotency_key="verify-second",
         step="verify",
     )
@@ -410,7 +573,7 @@ async def test_late_result_requires_verification_after_delivery(
         fast.id, "returned", store, status="completed", turn_id="result"
     )
     _status(store, parent.id, "build", "done")
-    _status(store, parent.id, "verify", "done")
+    _verdict(store, parent.id, "waived")
     await record_subagent_activity(
         slow.id, "returned", store, status="completed", turn_id="result"
     )
@@ -420,7 +583,7 @@ async def test_late_result_requires_verification_after_delivery(
     journal.append(
         parent.id,
         "status",
-        {"status": "done", "text": "checked both results"},
+        {"status": "done", "verdict": "waived", "text": "checked both results"},
         step="verify",
         idempotency_key="both",
     )
@@ -428,3 +591,227 @@ async def test_late_result_requires_verification_after_delivery(
         slow.id, "returned", store, status="completed", turn_id="result"
     )
     assert not evaluate_stop_gate(store, parent)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "edited",
+        "deleted",
+        "outside",
+        "remote",
+        "redispatch",
+        "new_goal",
+        "new_dependency_goal",
+        "no_files_goal",
+        "late_attempt",
+    ],
+)
+def test_bound_verifier(
+    conversation_store: SqlAlchemyConversationStore,
+    on: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.subagent_activity import (
+        RequirementPin,
+        latest_request_version,
+        record_child_dispatch,
+    )
+
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0" if change == "remote" else "1")
+    target = tmp_path / "out.txt"
+    if change == "outside":
+        target.symlink_to(Path(__file__).resolve())
+    else:
+        target.write_text("one")
+    store = conversation_store
+    parent = store.create_conversation(workspace=str(tmp_path))
+    sid = parent.id
+    checker = store.create_conversation(parent_conversation_id=sid)
+    journal = open_store(store)
+    assert journal is not None
+    plan = {
+        "name": "build",
+        "steps": [
+            {"id": "build", "name": "Build"},
+            {
+                "id": "verify",
+                "name": "Verify",
+                "verify_files": ["out.txt"],
+                "depends_on": ["build"],
+            },
+        ],
+    }
+    if change == "no_files_goal":
+        plan["steps"][1].pop("verify_files")
+    journal.append(sid, "plan", plan, idempotency_key="plan")
+    _status(store, sid, "build", "done")
+
+    def post(text: str) -> None:
+        store.append(
+            sid,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=text,
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+                )
+            ],
+        )
+
+    post("build")
+    request = latest_request_version(store, sid)
+    assert request
+    pin = RequirementPin("a" * 64, request)
+    record_child_dispatch(store, checker, "first", pin)
+
+    def returned(key: str) -> None:
+        journal.append(
+            sid,
+            "dispatch_result",
+            {"status": "completed", "child": checker.id, "dispatch_id": key},
+            idempotency_key="result-" + key,
+        )
+
+    returned("first")
+    _verdict(store, sid, "passed", checker.id)
+    if change in ("remote", "outside"):
+        assert "versions unavailable" in _stop(store, sid)[0]
+        return
+    assert _stop(store, sid) == []
+    assert _labels(store, sid)[COMPLETION_LABEL].startswith("verified:")
+    if change in ("new_goal", "new_dependency_goal", "no_files_goal"):
+        plan["steps"][int(change != "new_dependency_goal")]["goal"] = "require a different output"
+        journal.append(sid, "plan", plan, idempotency_key="changed-plan")
+        _verdict(store, sid, "passed", checker.id, n=2)
+        assert "scope changed" in _stop(store, sid)[0]
+        return
+    if change == "late_attempt":
+        from omnigent.server.subagent_activity import record_child_attempt
+
+        record_child_dispatch(store, checker, "second", pin)
+        record_child_attempt(store, checker.id, "second", "current")
+        journal.append(
+            sid,
+            "dispatch_result",
+            {
+                "status": "completed",
+                "child": checker.id,
+                "dispatch_id": "second",
+                "response_id": "current",
+                "disposition": "current",
+            },
+            idempotency_key="current-result",
+        )
+        _verdict(store, sid, "passed", checker.id, n=2)
+        record_child_attempt(store, checker.id, "first", "late")
+        journal.append(
+            sid,
+            "dispatch_result",
+            {
+                "status": "failed",
+                "child": checker.id,
+                "dispatch_id": "first",
+                "response_id": "late",
+                "disposition": "superseded",
+            },
+            idempotency_key="delayed-result",
+        )
+        assert _stop(store, sid) == []
+        record_child_attempt(store, checker.id, "second", "retry")
+        _verdict(store, sid, "passed", checker.id, n=3)
+        assert "no current result" in _stop(store, sid)[0]
+        return
+    if change == "same":
+        (tmp_path / "unrelated").write_text("ok")
+        assert _stop(store, sid) == []
+        post("rebuild")
+        assert "no current result" in _stop(store, sid)[0]
+        return
+    if change == "deleted":
+        target.unlink()
+    else:
+        target.write_text("two")
+    (reason,) = _stop(store, sid)
+    assert ("versions unavailable" if change == "deleted" else "files changed") in reason
+    assert COMPLETION_LABEL not in _labels(store, sid)
+    if change == "redispatch":
+        record_child_dispatch(store, checker, "second", pin)
+        returned("second")
+        _verdict(store, sid, "passed", checker.id, n=2)
+        assert _stop(store, sid) == []
+        assert _labels(store, sid)[COMPLETION_LABEL].startswith("verified:")
+    else:
+        assert _stop(store, sid) == []
+        assert _labels(store, sid)[COMPLETION_LABEL].startswith("unresolved:")
+
+
+@pytest.mark.parametrize(
+    "files", [["../a"], ["/a"], [], "file", ["a/./b"], [str(i) for i in range(65)]]
+)
+def test_invalid_verification_targets(files: object) -> None:
+    from omnigent.entities.session_journal import InvalidJournalEntryError, normalize_plan
+
+    with pytest.raises(InvalidJournalEntryError, match="verify_files"):
+        normalize_plan([{"id": "verify", "name": "Verify", "verify_files": files}], name="p")
+
+
+def test_previous_verification_result_cannot_cover_new_attempt(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    sid = _checked(conversation_store)
+    journal = open_store(conversation_store)
+    assert journal
+    journal.append(sid, "dispatch", {"child": _CHECKER}, idempotency_key="retry")
+    _verdict(conversation_store, sid, "passed", _CHECKER)
+    assert "no current result" in _stop(conversation_store, sid)[0]
+
+
+def test_invalid_verifier_cannot_hide_later_work(
+    conversation_store: SqlAlchemyConversationStore, on: None
+) -> None:
+    store = conversation_store
+    sid = store.create_conversation().id
+    journal = open_store(store)
+    assert journal
+    steps = [{"id": name, "name": name} for name in ("build", "verify", "audit")]
+    journal.append(sid, "plan", {"name": "p", "steps": steps}, idempotency_key="plan")
+    _dispatch(store, sid, _WORKER)
+    _status(store, sid, "build", "done")
+    _dispatch(store, sid, _CHECKER)
+    _returned(store, sid, _CHECKER)
+    _returned(store, sid, _WORKER)
+    _verdict(store, sid, "passed", _CHECKER)
+    _verdict(store, sid, "passed", _WORKER, step="audit")
+    assert "started before any work" in _stop(store, sid)[0]
+
+
+def test_max_plan_versions_follow_only_transitive_dependencies(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.entities.session_journal import PLAN_MAX_STEPS, normalize_dispatch
+    from omnigent.server.verification_files import snapshot
+
+    parent = conversation_store.create_conversation()
+    steps = [
+        {
+            "id": f"s{i}",
+            "name": f"Stage {i}",
+            "depends_on": [f"s{i - 1}"] if i > 1 else [],
+        }
+        for i in range(PLAN_MAX_STEPS)
+    ]
+    versions = snapshot(parent, steps)
+    assert len(versions) == PLAN_MAX_STEPS
+    entry = normalize_dispatch("dispatch", {"child": "worker", "file_versions": versions})
+    assert entry["file_versions"] == versions
+    steps[0]["goal"] = "change an unrelated task"
+    unrelated = snapshot(parent, steps[::-1])
+    assert {key for key in versions if versions[key] != unrelated[key]} == {"s0"}
+    steps[1]["goal"] = "change the first prerequisite"
+    changed = snapshot(parent, steps)
+    assert {key for key in changed if changed[key] == unrelated[key]} == {"s0"}

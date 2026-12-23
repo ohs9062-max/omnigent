@@ -336,6 +336,20 @@ def _refuses_plan_description(response: httpx.Response | str, body: dict[str, An
     )
 
 
+# How servers from before verification verdicts refuse a status that carries one.
+_STATUS_FIELDS_REFUSAL = "invalid_entry: unknown status fields: verdict"
+
+
+def _refuses_status_verdict(response: httpx.Response | str, body: dict[str, Any]) -> bool:
+    """Whether an older server refused this status only because it carries a verdict."""
+    return (
+        isinstance(response, httpx.Response)
+        and response.status_code == 400
+        and "verdict" in body["content"]
+        and _server_message(response).startswith(_STATUS_FIELDS_REFUSAL)
+    )
+
+
 def _journal_error(response: httpx.Response, conversation_id: str) -> str:
     """Distinguish a missing session from other route errors, including disabled workflows."""
     message = _server_message(response)
@@ -363,7 +377,12 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_note":
         return {"kind": "note", "content": normalize_note(args.get("body")), "step": step}
     if tool_name == "sys_journal_write_status":
-        content = normalize_status(args.get("status"), text=args.get("text"))
+        content = normalize_status(
+            args.get("status"),
+            text=args.get("text"),
+            verdict=args.get("verdict"),
+            verifier=args.get("verifier"),
+        )
         return {"kind": "status", "content": content, "step": step}
     plan = normalize_plan(
         args.get("steps"),
@@ -452,6 +471,11 @@ async def _write(
     response = await _post_with_retries(server_client, url, body, conversation_id)
     if _refuses_plan_description(response, body):
         del body["content"]["description"]
+        response = await _post_with_retries(server_client, url, body, conversation_id)
+    elif _refuses_status_verdict(response, body):
+        # That server's stop gate doesn't read verdicts either.
+        for field in ("verdict", "verifier"):
+            body["content"].pop(field, None)
         response = await _post_with_retries(server_client, url, body, conversation_id)
     if isinstance(response, str):
         return _error(f"{tool_name} failed: {response}")
@@ -774,7 +798,10 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
     if kind == "status":
         status = str(content.get("status"))
         text = f": {content['text']}" if content.get("text") else ""
-        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}"
+        verdict = f" ({content['verdict']}" if content.get("verdict") else ""
+        if verdict:
+            verdict += f" by {content['verifier']})" if content.get("verifier") else ")"
+        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{verdict}{text}"
     if kind == "note":
         first, _, rest = str(content.get("body", "")).partition("\n")
         line = f"{head} · note{step}: {first}"

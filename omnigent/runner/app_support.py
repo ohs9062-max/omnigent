@@ -161,6 +161,7 @@ class _CommentRelayBinding:
         the spec could not be resolved and the fallback surface was used.
     :param bridge_dir: Directory the relay wrote ``tool_relay.json`` into,
         e.g. ``Path("/tmp/omnigent-bridge/conv_abc123")``.
+    :param managed: Whether the session has harness controls enabled.
     :param workflows_enabled: Whether the workflow tools were advertised.
     :param routing_available: The routing stamp the advertised surface was built
         under; the advisor is advertised only while it is ``True``.
@@ -174,6 +175,7 @@ class _CommentRelayBinding:
     workflows_enabled: bool = False
     routing_available: bool = False
     host_chrome: bool = False
+    managed: bool = False
 
 
 def _require_full_native_lock_coverage(

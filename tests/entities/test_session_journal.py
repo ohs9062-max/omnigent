@@ -67,6 +67,27 @@ def test_status_text_has_no_length_limit_and_stays_on_one_line() -> None:
     assert normalize_status("done", text=text)["text"] == " ".join(text.split())
 
 
+def test_status_verdict_goes_with_its_status_and_names_a_verifier() -> None:
+    passed = {"status": "done", "text": "ok", "verdict": "passed", "verifier": "Check it"}
+    assert normalize_content("status", passed) == passed
+    waived = {"status": "done", "text": "typo fix", "verdict": "waived"}
+    assert normalize_content("status", waived) == waived
+    for verdict in ("failed", "unverified"):
+        entry = {"status": "failed", "text": "x", "verdict": verdict}
+        assert normalize_content("status", entry) == entry
+        with pytest.raises(InvalidJournalEntryError, match="goes with status failed"):
+            normalize_status("done", text="x", verdict=verdict)
+    with pytest.raises(InvalidJournalEntryError, match="goes with status done"):
+        normalize_status("started", verdict="passed", verifier="Check it")
+    with pytest.raises(InvalidJournalEntryError, match="names its verifier"):
+        normalize_status("done", text="x", verdict="passed")
+    with pytest.raises(InvalidJournalEntryError, match="needs a verdict"):
+        normalize_status("done", text="x", verifier="Check it")
+    for verdict in ("ok", ["passed"]):
+        with pytest.raises(InvalidJournalEntryError, match="verdict must be one of"):
+            normalize_status("done", text="x", verdict=verdict)
+
+
 def test_note_is_trimmed_and_capped_in_bytes() -> None:
     assert normalize_note("\n# Summary\nbody\n\n") == {"body": "# Summary\nbody"}
     assert normalize_note("é" * (NOTE_BODY_MAX_BYTES // 2))["body"]

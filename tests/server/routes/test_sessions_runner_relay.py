@@ -16,7 +16,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.scheduled_context import (
     SCHEDULED_RUN_HEADER,
@@ -5164,3 +5164,83 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
             assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
     finally:
         _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+async def test_relay_keeps_the_input_identity_of_a_late_child_return(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import (
+        _forward_event_to_runner,
+        _relay_runner_stream_once,
+    )
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.session_journal import open_store
+    from omnigent.server.subagent_activity import _task_key
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id, title="worker:Review")
+    store.append(
+        parent.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="request",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Review"}]),
+            )
+        ],
+    )
+    prompt = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Go"}]},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202)), base_url="http://runner"
+    ) as runner:
+        old = await _forward_event_to_runner(child.id, child, prompt, store, runner)
+        new = await _forward_event_to_runner(child.id, child, prompt, store, runner)
+    ready = asyncio.Event()
+    ready.set()
+    await _relay_runner_stream_once(
+        child.id,
+        cast(
+            httpx.AsyncClient,
+            _ScriptedRunnerClient(
+                ready,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "old"},
+                        "persisted_item_id": old,
+                    },
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "new"},
+                        "persisted_item_id": new,
+                    },
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "new"},
+                        "persisted_item_id": new,
+                    },
+                    {"type": "session.status", "status": "idle"},
+                    {
+                        "type": "response.failed",
+                        "response": {"id": "old"},
+                        "persisted_item_id": old,
+                    },
+                    {"type": "session.status", "status": "failed"},
+                ],
+            ),
+        ),
+        store,  # type: ignore[arg-type]
+    )
+    journal = open_store(store)
+    assert journal is not None
+    [current, late] = journal.list_entries(parent.id, kind="dispatch_result").entries
+    assert current.content["dispatch_id"] == new
+    assert late.content["dispatch_id"] == old
+    assert late.content["disposition"] == "superseded"
+    assert journal.current_dispatch_result(parent.id, _task_key(child)) == current

@@ -369,6 +369,29 @@ async def test_an_older_server_takes_the_plan_without_its_description() -> None:
     ]
 
 
+async def test_a_verdict_is_sent_and_an_older_server_takes_the_status_without_it() -> None:
+    contents: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        content = json.loads(request.content)["content"]
+        contents.append(content)
+        if old and "verdict" in content:
+            message = "invalid_entry: unknown status fields: verdict, verifier"
+            return httpx.Response(
+                400, json={"error": {"code": "invalid_input", "message": message}}
+            )
+        return httpx.Response(200, json={**_ENTRY, "kind": "status", "content": content})
+
+    args = {"status": "done", "text": "ok", "verdict": "passed", "verifier": "Check it"}
+    plain = {"status": "done", "text": "ok"}
+    async with _client(handler) as client:
+        for old, sent in ((False, [args]), (True, [args, plain])):
+            contents.clear()
+            result = await _run(client, "sys_journal_write_status", {**args, "step": "verify"})
+            assert "error" not in result
+            assert contents == sent
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -406,6 +429,11 @@ async def test_invalid_arguments_never_reach_the_server() -> None:
         assert (await _run(client, "sys_journal_write_status", {"status": "running"}))[
             "error"
         ].startswith("invalid_entry: status must be one of")
+        unnamed_check: dict[str, object] = {"status": "done", "text": "ok", "verdict": "passed"}
+        assert (
+            "names its verifier"
+            in (await _run(client, "sys_journal_write_status", unnamed_check))["error"]
+        )
         cycle = {"name": "Loop", "steps": [{"id": "a", "name": "A", "depends_on": ["a"]}]}
         assert "cycle" in (await _run(client, "sys_journal_write_plan", cycle))["error"]
         unnamed = {"steps": [{"id": "a", "name": "A", "depends_on": []}]}

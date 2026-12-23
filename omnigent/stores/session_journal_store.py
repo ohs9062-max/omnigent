@@ -410,6 +410,142 @@ class SessionJournalStore:
             )
         ).scalar_one_or_none()
 
+    @staticmethod
+    def _dispatch_rows(conversation_id: str, kind: str) -> Select[Any]:
+        table = SqlSessionJournalEntry
+        return select(table).where(
+            table.workspace_id == current_workspace_id(),
+            table.conversation_id == conversation_id,
+            table.kind == encode_journal_entry_kind(kind),
+        )
+
+    def _latest_dispatch_row(
+        self, session: Session, conversation_id: str, kind: str, prefix: str
+    ) -> SqlSessionJournalEntry | None:
+        table = SqlSessionJournalEntry
+        return session.execute(
+            self._dispatch_rows(conversation_id, kind)
+            .where(table.idempotency_key.startswith(prefix, autoescape=True))
+            .order_by(table.position.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+    def current_dispatch_result(
+        self, conversation_id: str, task_key: str, *, request_fingerprint: str | None = None
+    ) -> JournalEntry | None:
+        """Read only a result of the latest dispatch and response attempt for this task."""
+        prefix = f"dispatch:{task_key}:"
+        with self._session("current_dispatch_result") as session:
+            dispatch = self._latest_dispatch_row(session, conversation_id, "dispatch", prefix)
+            if dispatch is None:
+                return None
+            fields = self._entries([dispatch])[0].content
+            if (
+                request_fingerprint is not None
+                and fields.get("request_fingerprint") != request_fingerprint
+            ):
+                return None
+            dispatch_id = fields["dispatch_id"]
+            attempt = self._latest_dispatch_row(
+                session, conversation_id, "dispatch", f"dispatch-attempt:{task_key}:{dispatch_id}:"
+            )
+            row = self._latest_dispatch_row(
+                session,
+                conversation_id,
+                "dispatch_result",
+                f"dispatch-result:{task_key}:{dispatch_id}:",
+            )
+            if row is None:
+                return None
+            result = self._entries([row])[0]
+            if result.content.get("disposition") != "current":
+                return None
+            if attempt is not None:
+                expected = self._entries([attempt])[0].content["response_id"]
+                if result.content.get("response_id") != expected:
+                    return None
+            return result
+
+    def _classify_dispatch_result(
+        self,
+        session: Session,
+        conversation_id: str,
+        fields: dict[str, Any],
+        task_key: str,
+        current_requirement_version: str | None,
+    ) -> dict[str, Any]:
+        """Resolve the input and the current generation under the journal head lock."""
+        table = SqlSessionJournalEntry
+        prefix = f"dispatch:{task_key}:"
+        dispatches = self._dispatch_rows(conversation_id, "dispatch")
+        latest = self._latest_dispatch_row(session, conversation_id, "dispatch", prefix)
+        dispatch_id = fields.get("dispatch_id")
+        original = (
+            session.execute(
+                dispatches.where(table.idempotency_key == prefix + dispatch_id).limit(1)
+            ).scalar_one_or_none()
+            if isinstance(dispatch_id, str)
+            else None
+        )
+        if original is None:
+            return {**fields, "disposition": "unverified"}
+        dispatch = self._entries([original])[0].content
+        if dispatch.get("child") != fields.get("child"):
+            return {**fields, "disposition": "unverified"}
+        version = dispatch.get("requirement_version")
+        fingerprint = dispatch.get("request_fingerprint")
+        requirement_status = (
+            "unverified"
+            if not version or not fingerprint or not current_requirement_version
+            else "stale"
+            if fingerprint != current_requirement_version
+            else "current"
+        )
+        attempt = self._latest_dispatch_row(
+            session, conversation_id, "dispatch", f"dispatch-attempt:{task_key}:{dispatch_id}:"
+        )
+        response_id = fields.get("response_id")
+        latest_response_id = (
+            self._entries([attempt])[0].content["response_id"] if attempt is not None else None
+        )
+        disposition = (
+            "superseded"
+            if (latest is not None and original.position < latest.position)
+            or (latest_response_id and response_id and latest_response_id != response_id)
+            else "unverified"
+            if latest_response_id and not response_id
+            else requirement_status
+        )
+        return {
+            **fields,
+            **({"requirement_version": version} if version else {}),
+            "requirement_status": requirement_status,
+            "disposition": disposition,
+        }
+
+    def record_dispatch_attempt(
+        self, conversation_id: str, task_key: str, dispatch_id: str, response_id: str
+    ) -> None:
+        """Record the runner response generation of a known input."""
+        with self._session("read_dispatch_attempt") as session:
+            original = session.execute(
+                self._dispatch_rows(conversation_id, "dispatch")
+                .where(
+                    SqlSessionJournalEntry.idempotency_key == f"dispatch:{task_key}:{dispatch_id}"
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            if original is None:
+                return
+            fields = self._entries([original])[0].content
+        response_key = uuid.uuid5(uuid.NAMESPACE_URL, response_id).hex
+        self.append(
+            conversation_id,
+            "dispatch",
+            {**fields, "response_id": response_id},
+            idempotency_key=f"dispatch-attempt:{task_key}:{dispatch_id}:{response_key}",
+        )
+
     def append(
         self,
         conversation_id: str,
@@ -421,6 +557,8 @@ class SessionJournalStore:
         scheduled_task_run_id: str | None = None,
         workflow_id: str | None = None,
         start_run: bool = True,
+        dispatch_task_key: str | None = None,
+        current_requirement_version: str | None = None,
     ) -> JournalAppend:
         """Append an entry to the session's journal.
 
@@ -473,13 +611,24 @@ class SessionJournalStore:
             position = self._lock_head(session, conversation_id)
             if not self._session_exists(session, conversation_id):
                 raise JournalSessionNotFoundError(f"session {conversation_id!r} not found")
+            candidate_result_key = (
+                f"dispatch-result:{dispatch_task_key}:{fields['dispatch_id']}:"
+                f"{uuid.uuid5(uuid.NAMESPACE_URL, idempotency_key).hex}"
+                if kind == "dispatch_result" and dispatch_task_key and "dispatch_id" in fields
+                else None
+            )
+            entry_keys = (
+                [idempotency_key, candidate_result_key]
+                if candidate_result_key
+                else [idempotency_key]
+            )
             earlier = session.execute(
                 _using(
                     select(SqlSessionJournalEntry)
                     .where(
                         SqlSessionJournalEntry.workspace_id == current_workspace_id(),
                         SqlSessionJournalEntry.conversation_id == conversation_id,
-                        SqlSessionJournalEntry.idempotency_key == idempotency_key,
+                        SqlSessionJournalEntry.idempotency_key.in_(entry_keys),
                     )
                     .order_by(SqlSessionJournalEntry.position)
                     .limit(1),
@@ -493,6 +642,15 @@ class SessionJournalStore:
                     )
                 return earlier, False, None
             entry_text, entry_content = stored, fields
+            if kind == "dispatch_result" and dispatch_task_key is not None:
+                entry_content = self._classify_dispatch_result(
+                    session,
+                    conversation_id,
+                    fields,
+                    dispatch_task_key,
+                    current_requirement_version,
+                )
+                entry_text = self._stored_contents([entry_content])[0]
             run_started_text = None
             copied_plan_text = None
             previous = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
@@ -548,6 +706,11 @@ class SessionJournalStore:
                     ]
                 )
             entry_step = step
+            result_key = (
+                candidate_result_key
+                if candidate_result_key and entry_content.get("disposition") == "current"
+                else idempotency_key
+            )
             entry_workflow_id = (
                 workflow_id if kind == "plan" else previous.workflow_id if previous else None
             )
@@ -620,7 +783,7 @@ class SessionJournalStore:
                 scheduled_task_run_id=scheduled_task_run_id,
                 workflow_id=entry_workflow_id,
                 step=entry_step,
-                idempotency_key=idempotency_key,
+                idempotency_key=result_key,
                 content=entry_text,
             )
             session.add(row)

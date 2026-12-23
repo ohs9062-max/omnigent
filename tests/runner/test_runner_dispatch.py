@@ -5634,9 +5634,18 @@ async def test_sys_session_send_model_lands_in_child_create_body(
     :param model: Family-appropriate model id for *harness*.
     """
     from omnigent.runner import app as runner_app
+    from omnigent.runner import tool_dispatch
     from omnigent.runner.tool_dispatch import execute_tool
 
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", tool_dispatch.OrderedDict())
+    monkeypatch.setitem(
+        runner_app._session_histories_ref,
+        "conv_parent_model",
+        [{"type": "message", "role": "user", "id": "item_req", "content": "Original goal"}],
+    )
+
     create_bodies: list[dict[str, Any]] = []
+    forwarded: list[str] = []
 
     monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
@@ -5655,6 +5664,7 @@ async def test_sys_session_send_model_lands_in_child_create_body(
             create_bodies.append(json.loads(request.content))
             return httpx.Response(201, json={"id": "conv_child_model"})
         if request.method == "POST" and request.url.path == "/v1/sessions/conv_child_model/events":
+            forwarded.append(json.loads(request.content)["data"]["content"][0]["text"])
             return httpx.Response(202, json={"queued": True})
         return httpx.Response(404, json={"error": str(request.url)})
 
@@ -5691,6 +5701,9 @@ async def test_sys_session_send_model_lands_in_child_create_body(
     assert len(create_bodies) == 1, "fresh named send must create exactly one child"
     assert create_bodies[0]["model_override"] == model
     assert create_bodies[0]["sub_agent_name"] == "worker"
+
+    assert len(forwarded) == 1 and "item item_req" in forwarded[0]
+    assert forwarded[0].endswith("Original goal")
 
 
 @pytest.mark.asyncio
@@ -10293,6 +10306,7 @@ def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_sys_session_create_bundle_mode_uploads_child_under_caller(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Bundle mode bundles a local agent config, POSTs the multipart
@@ -10308,7 +10322,16 @@ async def test_sys_session_create_bundle_mode_uploads_child_under_caller(
     import io
     import tarfile
 
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import tool_dispatch
     from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", tool_dispatch.OrderedDict())
+    monkeypatch.setitem(
+        runner_app._session_histories_ref,
+        "conv_caller",
+        [{"type": "message", "role": "user", "id": "item_req", "content": "Original goal"}],
+    )
 
     config_text = "name: helper\nprompt: do helpful things\n"
     (tmp_path / "helper.yaml").write_text(config_text)
@@ -10398,7 +10421,9 @@ async def test_sys_session_create_bundle_mode_uploads_child_under_caller(
     # The optional message is the child's first user event and its turn is
     # tracked, so the completion reaches the caller like a by-id send.
     assert len(event_bodies) == 1
-    assert event_bodies[0]["data"]["content"][0]["text"] == "start"
+    text = event_bodies[0]["data"]["content"][0]["text"]
+    assert text.startswith("start") and "item item_req" in text
+    assert text.endswith("Original goal")
     assert entry is not None, output
     assert entry.parent_session_id == "conv_caller"
 
@@ -11448,7 +11473,16 @@ async def test_sys_session_send_session_id_posts_to_direct_child(
     :param monkeypatch: Stubs the runner-local child registration so the
         dispatch runs without a live runner.
     """
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import tool_dispatch
     from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.setattr(tool_dispatch, "_original_request_sent", tool_dispatch.OrderedDict())
+    monkeypatch.setitem(
+        runner_app._session_histories_ref,
+        "conv_caller",
+        [{"type": "message", "role": "user", "id": "item_req", "content": "Original goal"}],
+    )
 
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -11491,7 +11525,9 @@ async def test_sys_session_send_session_id_posts_to_direct_child(
             subagent_work._session_inboxes_ref.pop("conv_caller", None)
 
     # Message reached the existing child; handle carries its id + running status.
-    assert event_posts[0]["data"]["content"][0]["text"] == "continue please"
+    text = event_posts[0]["data"]["content"][0]["text"]
+    assert text.startswith("continue please") and "item item_req" in text
+    assert text.endswith("Original goal")
     handle = json.loads(output)
     assert handle["conversation_id"] == "conv_child"
     assert handle["status"] == "launching"

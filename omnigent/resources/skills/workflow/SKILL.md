@@ -478,6 +478,18 @@ or Codex they come from the `omnigent` MCP server: in Claude Code,
   original scope. Check for work still running before replacing it to avoid
   duplicates. After recovery is exhausted, write `failed` naming the
   unresolved tasks. Preserve an intentional user Stop.
+- For local file changes, set `verify_files` on each independent verification
+  step before you dispatch its verifier. Keep the same workspace-relative paths
+  on replans. For shared work use a stable `[work=key]` title prefix across
+  branches and `[verify=key]` for its independent review.
+- Delegated work needs a verification step. Once the work is back, have a
+  different agent check it against the user's request and the original
+  evidence, then write that step `done` with `verdict: "passed"` and
+  `verifier` set to that agent's session ID or title. If more work comes back
+  afterwards, have it checked again. Write `verdict: "waived"` only for
+  low-risk work or an exemption the user approved, and say which in `text`.
+  Write status `failed` with `verdict: "failed"` when the check found the work
+  wrong, or `"unverified"` when it could not be checked.
 - Resolve a worker's questions from the context and authority you already
   have; do not grant permissions the user has not granted. Check a worker's
   claimed blocker against "Before asking or declaring a blocker" and send it

@@ -3529,6 +3529,25 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     return _dispatch
 
 
+async def _scheduled_dispatch_input(
+    deps: FireDeps, conv: Conversation, task: ScheduledTask, *, managed: bool = False
+) -> SessionEventInput:
+    """Frame requests from the authorized transcript copy used by the scheduled run."""
+    from omnigent.policies.builtins.harness_controls import harness_controls_apply
+    from omnigent.server.subagent_activity import prepare_delegated_request
+
+    event = _prompt_event(run_prompt_text(task)) if managed else _task_event(task)
+    if (
+        task.source_session_id is not None
+        and not event.data.get("is_meta")
+        and harness_controls_apply(conv.labels)
+    ):
+        event, _ = await asyncio.to_thread(
+            prepare_delegated_request, deps.conversation_store, conv, event
+        )
+    return event
+
+
 async def _send_prompt(
     deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
 ) -> None:
@@ -3556,7 +3575,7 @@ async def _send_prompt(
         result = await _dispatch_session_event_to_runner(
             conv.id,
             conv,
-            _task_event(task),
+            await _scheduled_dispatch_input(deps, conv, task),
             deps.conversation_store,
             runner_client,
             agent_name=None,
@@ -3603,7 +3622,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task)),
+                await _scheduled_dispatch_input(deps, conv, task, managed=True),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
             )

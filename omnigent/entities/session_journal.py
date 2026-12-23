@@ -37,6 +37,14 @@ JOURNAL_KINDS: tuple[str, ...] = (
 AGENT_KINDS: frozenset[str] = frozenset({"status", "note", "plan"})
 
 STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
+# What a verification step concluded, and the status each verdict goes with: only a
+# passed or waived verification lets the step be done.
+VERDICT_STATUS: dict[str, str] = {
+    "passed": "done",
+    "waived": "done",
+    "failed": "failed",
+    "unverified": "failed",
+}
 # A step ID is short and stable, e.g. "propose"; it is stored in a column.
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -237,12 +245,18 @@ def normalize_step_id(step: object) -> str:
     return value
 
 
-def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
+def normalize_status(
+    status: object, *, text: object = None, verdict: object = None, verifier: object = None
+) -> dict[str, Any]:
     """Check a step status and return its content.
 
     :param status: One of :data:`STEP_STATUSES`.
     :param text: Why, on one line; required except for ``started``.
-    :returns: ``{"status": …, "text": … | None}``.
+    :param verdict: A verification step's conclusion, a key of :data:`VERDICT_STATUS`.
+    :param verifier: The child session that checked the work, by ID or title;
+        required for ``passed``.
+    :returns: ``{"status": …, "text": … | None}``, plus ``verdict`` and
+        ``verifier`` when given.
     :raises InvalidJournalEntryError: If a field is invalid.
     """
     if status not in STEP_STATUSES:
@@ -253,7 +267,22 @@ def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
         text = None
     else:
         text = _line("text", text)
-    return {"status": status, "text": text}
+    content: dict[str, Any] = {"status": status, "text": text}
+    if verdict is not None:
+        if not isinstance(verdict, str) or verdict not in VERDICT_STATUS:
+            raise InvalidJournalEntryError(f"verdict must be one of {', '.join(VERDICT_STATUS)}")
+        if status != VERDICT_STATUS[verdict]:
+            raise InvalidJournalEntryError(
+                f"a {verdict} verdict goes with status {VERDICT_STATUS[verdict]}"
+            )
+        if verdict == "passed" and verifier is None:
+            raise InvalidJournalEntryError("a passed verdict names its verifier session")
+        content["verdict"] = verdict
+    if verifier is not None:
+        if verdict is None:
+            raise InvalidJournalEntryError("verifier needs a verdict")
+        content["verifier"] = _line("verifier", verifier)
+    return content
 
 
 def normalize_note(body: object) -> dict[str, Any]:
@@ -276,7 +305,7 @@ def normalize_note(body: object) -> dict[str, Any]:
 def _plan_step(raw: object, index: int) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise InvalidJournalEntryError(f"steps[{index}] must be an object")
-    unknown = set(raw) - {"id", "name", "goal", "depends_on"}
+    unknown = set(raw) - {"id", "name", "goal", "depends_on", "verify_files"}
     if unknown:
         raise InvalidJournalEntryError(
             f"steps[{index}] has unknown fields: {', '.join(sorted(map(str, unknown)))}"
@@ -295,7 +324,25 @@ def _plan_step(raw: object, index: int) -> dict[str, Any]:
     dependencies = [normalize_step_id(dependency) for dependency in depends_on]
     if len(set(dependencies)) != len(dependencies):
         raise InvalidJournalEntryError(f"step {step_id!r} lists a dependency twice")
-    return {"id": step_id, "name": name, "goal": goal, "depends_on": dependencies}
+    step: dict[str, Any] = {"id": step_id, "name": name, "goal": goal, "depends_on": dependencies}
+    if "verify_files" in raw:
+        files = raw["verify_files"]
+        if (
+            not isinstance(files, list)
+            or not files
+            or any(
+                not isinstance(path, str)
+                or not path.isprintable()
+                or len(path) > 512
+                or "\\" in path
+                or ":" in path
+                or any(part in ("", ".", "..") for part in path.split("/"))
+                for path in files
+            )
+        ):
+            raise InvalidJournalEntryError("verify_files needs workspace-relative file paths")
+        step["verify_files"] = sorted(set(files))
+    return step
 
 
 def _check_acyclic(steps: list[dict[str, Any]]) -> None:
@@ -358,6 +405,8 @@ def normalize_plan(
     if len(steps) > PLAN_MAX_STEPS:
         raise InvalidJournalEntryError(f"a plan has at most {PLAN_MAX_STEPS} steps")
     normalized = [_plan_step(raw, index) for index, raw in enumerate(steps)]
+    if sum(len(step.get("verify_files", [])) for step in normalized) > 64:
+        raise InvalidJournalEntryError("verify_files allows at most 64 files per plan")
     ids = [step["id"] for step in normalized]
     duplicates = sorted({step_id for step_id in ids if ids.count(step_id) > 1})
     if duplicates:
@@ -387,11 +436,27 @@ def normalize_plan(
 _DISPATCH_FIELDS: dict[str, frozenset[str]] = {
     "dispatch": frozenset(
         {"child", "agent", "title", "model", "reasoning_effort", "permission_mode"}
-        | {"instruction_chars"}
+        | {
+            "instruction_chars",
+            "dispatch_id",
+            "requirement_version",
+            "request_fingerprint",
+            "file_versions",
+            "response_id",
+        }
     ),
     "dispatch_result": frozenset(
         {"child", "status", "duration_s", "input_tokens", "output_tokens", "total_tokens"}
-        | {"cost_usd", "output_chars", "retries"}
+        | {
+            "cost_usd",
+            "output_chars",
+            "retries",
+            "dispatch_id",
+            "requirement_version",
+            "response_id",
+            "requirement_status",
+            "disposition",
+        }
     ),
 }
 DISPATCH_TEXT_MAX_CHARS = 200
@@ -406,7 +471,20 @@ def normalize_dispatch(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
     for name, value in content.items():
         if value is None:
             continue
-        if isinstance(value, str):
+        if name == "file_versions":
+            if (
+                not isinstance(value, dict)
+                or len(value) > PLAN_MAX_STEPS
+                or any(
+                    not isinstance(k, str)
+                    or not _STEP_ID.fullmatch(k)
+                    or not isinstance(v, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}|unknown", v)
+                    for k, v in value.items()
+                )
+            ):
+                raise InvalidJournalEntryError("invalid file_versions")
+        elif isinstance(value, str):
             value = value[:DISPATCH_TEXT_MAX_CHARS]
         elif isinstance(value, bool) or not isinstance(value, int | float):
             raise InvalidJournalEntryError(f"{kind} field {name} must be text or a number")
@@ -425,10 +503,15 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         or a field is invalid.
     """
     if kind == "status":
-        unknown = set(content) - {"status", "text"}
+        unknown = set(content) - {"status", "text", "verdict", "verifier"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown status fields: {', '.join(sorted(unknown))}")
-        return normalize_status(content.get("status"), text=content.get("text"))
+        return normalize_status(
+            content.get("status"),
+            text=content.get("text"),
+            verdict=content.get("verdict"),
+            verifier=content.get("verifier"),
+        )
     if kind == "note":
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")

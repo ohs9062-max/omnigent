@@ -14,8 +14,10 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, TypeAlias
 
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -311,7 +313,7 @@ _LONG_WORK_TOOLS = frozenset(
     }
 )
 _READS_KEPT_SESSIONS = 512
-_session_reads: OrderedDict[str, set[str]] = OrderedDict()
+_session_reads: OrderedDict[str, dict[str, object]] = OrderedDict()
 
 
 def required_document_paths(labels: object) -> tuple[str, ...]:
@@ -360,7 +362,86 @@ def _read_key(conversation_id: str, doc: str) -> str:
 
 def _read_evidence(value: object) -> bool:
     """Accept legacy records and hashes of returned text ranges."""
+    if isinstance(value, dict):
+        value = value.get("digest")
+        if value is True:
+            return False
     return value is True or (isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value)))
+
+
+def workspace_file_version(workspace: str | None, doc: str) -> str | None:
+    """Stat only local workspace files, without rereading content or following escapes."""
+    if not workspace or not os.path.isabs(workspace):
+        return None
+    try:
+        root = Path(workspace).resolve(strict=True)
+        path = (root / doc).resolve(strict=True)
+        if not path.is_relative_to(root):
+            return None
+        info = path.stat()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    stamp = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return hashlib.sha256(str(stamp).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _current_read(value: object, workspace: str | None, doc: str) -> bool:
+    """Require a fresh read when a known file disappeared or its stamp changed."""
+    if not _read_evidence(value):
+        return False
+    prior = value.get("version") if isinstance(value, dict) else None
+    return prior == workspace_file_version(workspace, doc)
+
+
+def _returned_span(name: str, args: _Json, result: object, text: str) -> _Json:
+    """Record only observable text. A range never implies semantic verification."""
+    span: _Json = {
+        "digest": hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(),
+        "chars": len(text),
+    }
+    details = result if isinstance(result, dict) else {}
+    file = details.get("file", details)
+    if not isinstance(file, dict):
+        return span
+    if (
+        details.get("truncated")
+        or file.get("truncated")
+        or re.search(
+            r"(?i)\b(?:output truncated|truncated:\s*[0-9]+"
+            r"|truncated [0-9]+ (?:tokens|chars)|lines omitted)\b",
+            text,
+        )
+    ):
+        span["truncated"] = True
+        return span
+    first = file.get("startLine", file.get("offset", args.get("offset", 1)))
+    if name in _DOC_SHELLS:
+        command = args.get("cmd" if name == "exec_command" else "command")
+        if not isinstance(command, str):
+            return span
+        argv = shlex.split(command)
+        if argv[0] == "tail":
+            return span
+        first = 1
+        if argv[0] == "sed":
+            start = argv[2].split(",")[0].rstrip("p")
+            if len(start) > 12:
+                return span
+            first = int(start)
+    elif name not in {"sys_os_read", "Read"}:
+        return span
+    if type(first) is int and first > 0:
+        count = text.count("\n") + int(not text.endswith("\n"))
+        if name == "sys_os_read":
+            # The OS helper windows text with splitlines, including Unicode separators.
+            count = len(text.splitlines())
+            reported = file.get("returned_lines", count)
+            if type(reported) is not int or reported != count:
+                return span
+        span["lines"] = [first, first + count - 1]
+    return span
 
 
 def _note_document_result(
@@ -373,7 +454,8 @@ def _note_document_result(
     name, args = _tool_call({"data": request})
     if name not in DOCUMENT_RESULT_TOOLS:
         return None
-    cwd = request.get("cwd")
+    workspace = event.get("_document_workspace")
+    cwd = request.get("cwd") or workspace
     cwd = cwd if isinstance(cwd, str) and posixpath.isabs(cwd) else ""
     workdir = args.get("workdir", cwd) if name in _DOC_SHELLS else cwd
     if not isinstance(workdir, str) or (not cwd and workdir):
@@ -410,19 +492,20 @@ def _note_document_result(
     ):
         return None
     if writing:
-        seen = _session_reads.get(conversation_id, set())
+        seen = _session_reads.get(conversation_id, {})
         updates = [
             {"key": _read_key(conversation_id, doc), "action": "set", "value": False}
             for doc in sorted(matched)
             if _read_evidence(persisted.get(_read_key(conversation_id, doc))) or doc in seen
         ]
-        seen.difference_update(matched)
+        for doc in matched:
+            seen.pop(doc, None)
         return {"result": "ALLOW", "state_updates": updates} if updates else None
     body = result
     if isinstance(result, dict):
         if name in _READ_TOOLS:
             file = result.get("file", result)
-            if not isinstance(file, dict):
+            if not isinstance(file, dict) or file.get("encoding") == "base64":
                 return None
             body = file.get("content", file.get("text", file.get("output")))
         else:
@@ -437,29 +520,51 @@ def _note_document_result(
         command = args.get("cmd" if name == "exec_command" else "command")
         if not isinstance(command, str) or shlex.split(command)[0] not in {"head", "tail"}:
             return None
-        sections = re.split(r"(?m)^==> (.*?) <==\r?$", body)
+        sections = re.split(r"(?m)^==> (.*?) <==\r?\n", body)
         if sections[1::2] != targets:
             return None
-        by_path = {
-            posixpath.normpath(posixpath.join(cwd, workdir, path)): text.strip("\r\n")
-            for path, text in zip(targets, sections[2::2], strict=True)
-            if text.strip()
-        }
+        by_path = {}
+        for index, (path, text) in enumerate(zip(targets, sections[2::2], strict=True)):
+            # GNU head/tail insert one separator before the next header.
+            # Leading blank lines and the file's own last newline are evidence.
+            if index < len(targets) - 1:
+                text = text.removesuffix("\n")
+            if text.strip():
+                by_path[posixpath.normpath(posixpath.join(cwd, workdir, path))] = text
         contents = {
             doc: by_path[path]
             for doc in matched
             if (path := posixpath.normpath(posixpath.join(cwd, doc))) in by_path
         }
     updates = []
+    recorded: dict[str, object] = {}
     for doc, text in sorted(contents.items()):
-        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+        version = workspace_file_version(workspace, doc)
+        if (
+            workspace
+            and not posixpath.isabs(doc)
+            and posixpath.normpath(cwd) != posixpath.normpath(workspace)
+        ):
+            continue
         key = _read_key(conversation_id, doc)
-        if persisted.get(key) != digest:
-            updates.append({"key": key, "action": "set", "value": digest})
+        prior = persisted.get(key)
+        span = _returned_span(name, args, result, text)
+        evidence = {**span, "version": version}
+        if version and isinstance(prior, dict) and prior.get("version") == version:
+            previous = prior.get("spans", [])
+            if not isinstance(previous, list):
+                previous = []
+            recent = [s for s in previous[-8:] if s != span]
+            evidence["spans"] = [*recent[-7:], span]
+        elif version:
+            evidence["spans"] = [span]
+        recorded[doc] = evidence
+        if prior != evidence:
+            updates.append({"key": key, "action": "set", "value": evidence})
     if "session_state" not in event:
-        seen = _session_reads.setdefault(conversation_id, set())
+        seen = _session_reads.setdefault(conversation_id, {})
         _session_reads.move_to_end(conversation_id)
-        seen.update(contents)
+        seen.update(recorded)
         while len(_session_reads) > _READS_KEPT_SESSIONS:
             _session_reads.popitem(last=False)
     return {"result": "ALLOW", "state_updates": updates} if updates else None
@@ -484,11 +589,17 @@ def _required_docs_before_long_work(event: _Json) -> _Json | None:
     if not long_work:
         return None
     persisted = event.get("session_state") or {}
+    fallback: dict[str, object] = (
+        {} if "session_state" in event else _session_reads.get(conversation_id, {})
+    )
     missing = [
         doc
         for doc in docs
-        if not _read_evidence(persisted.get(_read_key(conversation_id, doc)))
-        and ("session_state" in event or doc not in _session_reads.get(conversation_id, ()))
+        if not _current_read(
+            persisted.get(_read_key(conversation_id, doc), fallback.get(doc)),
+            event.get("_document_workspace"),
+            doc,
+        )
     ]
     if not missing:
         return None
@@ -507,13 +618,16 @@ _RULES: tuple[Callable[[_Json], _Json | None], ...] = (
 )
 
 
-def harness_controls(event: _Json) -> _Json:
+def harness_controls(event: _Json, config: dict[str, str] | None = None) -> _Json:
     """
     Evaluate every harness control rule against a tool call.
 
+    :param config: Local workspace from the session record, when available.
     :param event: V0 policy event; each rule reads what it needs (tool call, labels, usage).
     :returns: The first rule's decision, else ALLOW (also when a rule raises).
     """
+    if config and config.get("workspace"):
+        event = {**event, "_document_workspace": config["workspace"]}
     if not isinstance(event.get("data"), dict):
         return _ALLOW
     if event.get("type") == "tool_result":

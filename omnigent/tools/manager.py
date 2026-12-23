@@ -49,6 +49,7 @@ from omnigent.tools.builtins import (
     SysSessionLinkPrTool,
     SysSessionListTool,
     SysSessionRenameTool,
+    SysSessionSendManyTool,
     SysSessionSendTool,
     SysSessionShareTool,
     SysSessionUpdateTool,
@@ -561,6 +562,7 @@ class ToolManager:
         self._tools[SysSessionSendTool.name()] = SysSessionSendTool(
             sub_specs=sub_specs,
         )
+        self._tools[SysSessionSendManyTool.name()] = SysSessionSendManyTool(sub_specs=sub_specs)
         self._tools[SysSessionCloseTool.name()] = SysSessionCloseTool()
         # Model awareness pairs with the dispatch grant: the per-worker
         # listing exists to pick a valid ``args.model`` for send.

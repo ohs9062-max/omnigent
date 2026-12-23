@@ -2168,6 +2168,13 @@ def register_core_routes(
                         "The first task must be text", code=ErrorCode.INVALID_INPUT
                     )
                 body.initial_input = orchestration_message(source.id, content[0].get("text"))
+                from omnigent.policies.builtins.harness_controls import harness_controls_apply
+                from omnigent.server.subagent_activity import prepare_delegated_request
+
+                if harness_controls_apply(source.labels, body.labels):
+                    body.initial_input, _ = await asyncio.to_thread(
+                        prepare_delegated_request, conversation_store, source, body.initial_input
+                    )
             if body.host_type == "external":
                 placement = await asyncio.to_thread(
                     routing_host_session, source, conversation_store
@@ -5978,7 +5985,22 @@ def register_core_routes(
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
-            await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            from omnigent.policies.builtins.harness_controls import harness_controls_apply
+            from omnigent.server.task_claim import DELIVERED, DISPATCH, record_task_receipt
+
+            if (
+                pre_write_conv is not None
+                and pre_write_conv.labels.get(DISPATCH)
+                and DISPATCH not in labels_to_set
+                and (receipt := labels_to_set.get(DELIVERED))
+                and harness_controls_apply(pre_write_conv.labels)
+            ):
+                labels_to_set = {k: v for k, v in labels_to_set.items() if k != DELIVERED}
+                await asyncio.to_thread(
+                    record_task_receipt, conversation_store, pre_write_conv, receipt
+                )
+            if labels_to_set:
+                await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:

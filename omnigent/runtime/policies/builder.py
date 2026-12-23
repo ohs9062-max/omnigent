@@ -895,6 +895,12 @@ def build_policy_engine(
             REQUIRED_DOCS_LABEL_KEY in label_defs
         )
         controls = _HARNESS_CONTROLS_SPEC if has_docs else _CALL_ONLY_CONTROLS
+        if has_docs and conv is not None and conv.workspace:
+            from omnigent.server.auth import local_single_user_enabled
+
+            # Never resolve a remote runner's paths on a multi-user server.
+            if local_single_user_enabled():
+                controls = replace(controls, config={"workspace": conv.workspace})
         required_specs = (*required_specs, controls)
     if _controls and worker_token_controls_apply():
         required_specs = (*required_specs, _WORKER_ROUTING_SPEC)
