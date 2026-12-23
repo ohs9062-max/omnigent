@@ -76,6 +76,7 @@ class _QueuedResponseServerClient:
         :returns: The next pre-built response from the queue.
         :raises AssertionError: If more POSTs are made than responses queued.
         """
+        assert json["data"]["origin"] == "inbox_wake"
         notice = json["data"]["content"][0]["text"]
         created_by = json.get("created_by")
         self.calls.append(

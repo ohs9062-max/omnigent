@@ -13285,6 +13285,7 @@ async def _wake_parent_for_blocked_child(
     body = SessionEventInput(
         type="message",
         data={
+            "origin": "subagent_block",
             "role": "user",
             "content": [{"type": "input_text", "text": notice}],
         },

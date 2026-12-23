@@ -1419,6 +1419,7 @@ async def _deliver_subagent_wake_post(
                 "type": "message",
                 "data": {
                     "role": "user",
+                    "origin": "inbox_wake",
                     "stable_id": stable_id,
                     "content": [{"type": "input_text", "text": notice}],
                 },

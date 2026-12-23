@@ -720,7 +720,7 @@ def test_runner_handoff_is_not_attached_twice(
             ("Latest user request", "final instruction"),
         )
     ]
-    for items in (picked, picked[-1:]):
+    for items in (picked, picked[1:], picked[-1:]):
         text = "task" + render_requests(parent.id, items, source="parent session")
         body = SessionEventInput(
             type="message",
@@ -729,3 +729,78 @@ def test_runner_handoff_is_not_attached_twice(
         forwarded, pin = prepare_child_request(store, child, body)
         assert forwarded == body
         assert pin is not None
+
+    delta = render_requests(parent.id, picked[1:], source="parent session")
+    for invalid in (
+        delta.replace("mandatory constraint", "edited"),
+        delta.replace("final instruction", "edited"),
+    ):
+        body = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": invalid}]},
+        )
+        forwarded, pin = prepare_child_request(store, child, body)
+        assert forwarded != body
+        assert pin is not None
+
+    _request(store, parent.id, "newest")
+    body = SessionEventInput(
+        type="message", data={"role": "user", "content": [{"type": "input_text", "text": delta}]}
+    )
+    forwarded, _ = prepare_child_request(store, child, body)
+    assert "newest" in forwarded.data["content"][-1]["text"]
+
+
+def test_runner_and_server_share_native_wake_provenance(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.native.request_context import render_requests, select_user_requests
+    from omnigent.server.subagent_activity import prepare_child_request
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_controls")
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id)
+    wake = (
+        "[System: sub-agent test/task finished (completed) — unconfirmed idle, "
+        "verify output. results waiting in inbox. Call sys_read_inbox to collect.]"
+    )
+    messages = [
+        ("first", None),
+        (wake, None),
+        (wake, "inbox_wake"),
+        ("constraint", None),
+        ("latest", None),
+        ("wake", "inbox_wake"),
+        (wake, "inbox_wake"),
+    ]
+    rows = store.append(
+        parent.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="user-input",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": text}],
+                    user_authored=True,
+                    origin=origin,
+                ),
+            )
+            for text, origin in messages
+        ],
+    )
+    picked = select_user_requests([dict(row.data.model_dump(), id=row.id) for row in rows])
+    assert [text for _, _, text in picked] == [
+        "first",
+        wake,
+        "constraint",
+        "latest",
+    ]
+    text = "check" + render_requests(parent.id, picked, source="parent session")
+    body = SessionEventInput(
+        type="message", data={"role": "user", "content": [{"type": "input_text", "text": text}]}
+    )
+    forwarded, pin = prepare_child_request(store, child, body)
+    assert forwarded == body
+    assert pin is not None

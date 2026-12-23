@@ -1080,3 +1080,57 @@ async def test_stale_qualified_namesake_waits_for_fresh_catalog(
     assert harness.notices == []
     stored = model_catalog_store.read_catalog("codex-native", fingerprint)
     assert stored == (stale_rows if refresh == "error" else fresh_rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent", "managed", "override", "expected"),
+    [
+        ("parent", True, None, "gpt-6.1-terra"),
+        (None, True, None, "account-model"),
+        ("parent", False, None, "account-model"),
+        ("parent", True, "chosen-model", "chosen-model"),
+    ],
+)
+async def test_managed_codex_worker_default_at_launch(
+    parent: str | None,
+    managed: bool,
+    override: str | None,
+    expected: str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.runner.session_init_protocol import (
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    harness = codex_launch_harness
+    harness.snapshot.update(model_override=override, workspace=str(tmp_path))
+    (tmp_path / "pyproject.toml").write_text('[tool.omnigent]\ncodex_worker_tier="terra"')
+    monkeypatch.setattr(
+        codex_app,
+        "resolve_native_codex_launch",
+        lambda *, model, **kwargs: codex_app.NativeCodexLaunch([], model, None),
+    )
+    harness.seed_catalog(
+        [
+            {"id": "account-model", "isDefault": True},
+            {"id": "gpt-6.1-terra"},
+            {"id": "chosen-model"},
+        ]
+    )
+    envelope = RunnerSessionInitEnvelope.model_construct(
+        snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1, parent_session_id=parent),
+        harness_controls=managed,
+    )
+    await runner_native._auto_create_codex_terminal(
+        _SESSION_ID,
+        harness.registry,
+        lambda _sid, _event: None,
+        agent_spec=harness.agent_spec,
+        server_client=harness.server_client,
+        session_init=envelope,
+    )
+    assert harness.builds[0]["model"] == expected

@@ -361,3 +361,16 @@ async def test_partial_instruction_retains_history_lookup(size: int, budget: int
     assert "Read omitted instructions" in block
     assert "conversation_id=conv item_id=original" in block
     assert len(block) <= budget
+
+
+@pytest.mark.parametrize("kind", ["sub-agent a/b", "background task handle_x (tool)"])
+def test_wake_provenance_preserves_identical_user_text(kind: str) -> None:
+    wake = (
+        f"[System: {kind} finished (completed) — unconfirmed idle, verify output. "
+        "results waiting in inbox. Call sys_read_inbox to collect.]"
+    )
+    item = dict(_user(wake, "w"), user_authored=True)
+    assert real_user_text(item) == wake
+    assert real_user_text(dict(item, origin="inbox_wake")) is None
+    literal = wake + " 이 문구를 설명해"
+    assert real_user_text(dict(_user(literal, "u"), user_authored=True)) == literal

@@ -1,3 +1,6 @@
+[tool.omnigent]
+codex_worker_tier = "terra"
+
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"

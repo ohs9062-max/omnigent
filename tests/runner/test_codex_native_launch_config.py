@@ -1013,3 +1013,18 @@ def test_required_document_paths_only_in_managed_root_guidance() -> None:
     child = _worker_envelope(True, "parent")
     child.snapshot.labels.update(root.snapshot.labels)
     assert _coordinator_context_instructions(child) is None
+
+
+def test_workspace_codex_worker_model_uses_only_offered_models(tmp_path) -> None:
+    from omnigent.runner.native.orchestration import _workspace_codex_worker_model
+
+    config = tmp_path / "pyproject.toml"
+    catalog: list[dict[str, Any]] = [{"id": "gpt-6.1-terra"}]
+    assert _workspace_codex_worker_model(tmp_path, catalog) is None
+    config.write_text('[tool.omnigent]\ncodex_worker_tier = "terra"\n')
+    assert _workspace_codex_worker_model(tmp_path, catalog) == "gpt-6.1-terra"
+    with pytest.raises(RuntimeError, match="Select a model explicitly"):
+        _workspace_codex_worker_model(tmp_path, [{"id": "other"}, {**catalog[0], "hidden": True}])
+    for invalid in ("[", "tool = 1", 'tool.omnigent.codex_worker_tier = ["terra"]'):
+        config.write_text(invalid)
+        assert _workspace_codex_worker_model(tmp_path, catalog) is None

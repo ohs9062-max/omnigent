@@ -164,6 +164,7 @@ async def test_record_publish_delivers_wake_message_to_parent(
         runner_router: Any | None = None,
         agent_revision: str | None = None,
     ) -> str:
+        assert body.data["origin"] == "subagent_block"
         delivered.append(
             _DispatchCall(
                 session_id=session_id,

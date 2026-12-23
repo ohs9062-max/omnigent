@@ -214,14 +214,20 @@ def _request_text(row: ConversationItem | None) -> tuple[str, str] | None:
     if row is None:
         return None
     data = row.data
-    if not isinstance(data, MessageData) or data.role != "user" or data.is_meta or data.origin:
+    if not isinstance(data, MessageData) or data.role != "user":
         return None
-    text = real_user_text({"role": "user", "content": data.content})
+    # Preserve provenance exactly as the runner and journal do. A different
+    # selection here invalidates a valid runner block and appends it twice.
+    text = real_user_text(data.model_dump())
     return (row.id, text) if text else None
 
 
 def render_original_request(
-    source_id: str, requests: list[tuple[str, str]], budget: int | None = None
+    source_id: str,
+    requests: list[tuple[str, str]],
+    budget: int | None = None,
+    *,
+    incremental: bool = False,
 ) -> str:
     """Use the same durable references and truncation as the runner."""
     return render_requests(
@@ -229,7 +235,7 @@ def render_original_request(
         [
             (
                 "Original user request"
-                if not i
+                if not i and not incremental
                 else "Latest user request"
                 if i == len(requests) - 1
                 else "Earlier user request",
@@ -364,6 +370,9 @@ def prepare_delegated_request[Event: SessionEventInput](
                 return body, _pin(block, latest)
             offset = text.find(marker)
             if offset < 0:
+                # After an earlier dispatch, the runner sends only new instructions.
+                offset = text.find(f"\n\n[Earlier user request (parent session {source.id}, item ")
+            if offset < 0:
                 continue
             previous = text[offset:]
             source_label = f"[Message from session {source.id}]\n"
@@ -407,7 +416,7 @@ def _queued_request_pin(
         + r", )?item ([0-9a-f]{32}), sha256 [0-9a-f]{12}\) — verbatim\]\n"
     )
     refs = headers.findall(block)
-    if not refs or len(refs) > 100 or refs[0][0] != "Original":
+    if not refs or len(refs) > 100 or refs[0][0] not in ("Original", "Earlier"):
         return None
     requests = []
     for _, ref in refs:
@@ -415,7 +424,7 @@ def _queued_request_pin(
         if request is None:
             return None
         requests.append(request)
-    if render_original_request(source_id, requests) != block:
+    if render_original_request(source_id, requests, incremental=refs[0][0] == "Earlier") != block:
         return None
     return _pin(block, requests[-1])
 

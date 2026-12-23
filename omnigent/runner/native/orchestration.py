@@ -1520,6 +1520,36 @@ def _is_managed_root(session_init: RunnerSessionInitEnvelope | None) -> bool:
     )
 
 
+def _workspace_codex_worker_model(workspace: Path, catalog: list[_JsonObject]) -> str | None:
+    """Use a workspace preference only for a model listed by this Codex login."""
+    import tomllib
+
+    path = workspace / "pyproject.toml"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(262_145)
+        if len(raw) > 262_144:
+            return None
+        tier = tomllib.loads(raw.decode())["tool"]["omnigent"]["codex_worker_tier"]
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    if not isinstance(tier, str) or not tier.isascii() or not tier.isalpha():
+        return None
+    for row in catalog:
+        model = row.get("id") or row.get("model")
+        if (
+            not row.get("hidden")
+            and isinstance(model, str)
+            and model.lower().endswith("-" + tier.lower())
+        ):
+            return validate_model_override(model)
+    raise RuntimeError(
+        f"No visible Codex worker model for tier {tier!r}. Select a model explicitly."
+    )
+
+
 def _worker_auto_compact_window(
     window: int | None,
     session_init: RunnerSessionInitEnvelope | None,
@@ -6151,6 +6181,19 @@ async def _auto_create_codex_terminal(
                     if _catalog_default is not None
                     else None
                 )
+                if (
+                    _is_managed_worker(session_init)
+                    and not original_external_session_id
+                    and not launch_config.fork_source_id
+                    and not launch_config.model_override
+                    and not unpinned_model
+                ):
+                    _default_id = (
+                        await asyncio.to_thread(
+                            _workspace_codex_worker_model, launch_config.workspace, _codex_catalog
+                        )
+                        or _default_id
+                    )
                 if _default_id:
                     _codex_launch = dataclasses.replace(_codex_launch, model=_default_id)
         if _codex_catalog and not _codex_catalog_was_stale:
